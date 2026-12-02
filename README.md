@@ -148,5 +148,15 @@ minisign key (above), the same key the app checks updates with.
 
 News: [t.me/Kometfy](https://t.me/Kometfy). The author: [@TABURELTER](https://t.me/TABURELTER) on Telegram.
 
+## Star History
+
+<a href="https://www.star-history.com/?repos=taburelter%2Fkometfy&type=date&legend=top-right">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=taburelter/kometfy&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=taburelter/kometfy&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=taburelter/kometfy&type=date&legend=top-left" />
+ </picture>
+</a>
+
 License: [GPL-3.0-only](LICENSE). Third-party notices are in [NOTICE.md](NOTICE.md), contributions go as in
 [CONTRIBUTING.md](CONTRIBUTING.md). The app's interface is closed.
