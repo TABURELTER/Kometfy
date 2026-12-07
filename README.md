@@ -24,7 +24,7 @@
 |---|---|---|
 | **Windows** | Windows 10 и 11, 64 бит | [Установщик](https://kometfy.com/download/windows) |
 | **macOS** | macOS 13 и новее, Apple Silicon | [Образ DMG](https://kometfy.com/download/macos) |
-| **Android** | Android 8 и новее, телефоны и Android TV, 64 и 32 бит | [Файл APK](https://kometfy.com/download/android) |
+| **Android** | Android 8 и новее | [Файл APK](https://kometfy.com/download/android) |
 
 Все версии и что в них изменилось: [релизы](https://github.com/TABURELTER/Kometfy/releases). Новые версии приложение
 находит само и ставит только файл с подписью проекта.
@@ -132,7 +132,7 @@ minisign -Vm Kometfy_1.0.0_x64-setup.exe -x setup.minisig -P RWRPHHvqa8knM07dYob
 
 **Kometfy gets YouTube, Discord and Telegram past throttling, free, with no sign-up, right on your device.**
 
-Kometfy is an app for Windows 10/11, macOS 13+ on Apple Silicon and Android 8+, phones and Android TV
+Kometfy is an app for Windows 10/11, macOS 13+ on Apple Silicon and Android 8+
 ([download](https://kometfy.com/#download)). Its modes:
 
 - **Free: Zapret** needs nothing. Unlimited DPI bypass runs on the device (Zapret 2 on Windows, byedpi on Android and
