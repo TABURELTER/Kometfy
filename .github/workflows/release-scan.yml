@@ -41,7 +41,7 @@ jobs:
           files: assets/*
           update_release_body: ${{ github.event_name == 'release' }}
           github_token: ${{ github.token }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: scan-${{ env.TAG }}
           path: |
