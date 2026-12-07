@@ -4,7 +4,7 @@
 
 # Kometfy
 
-**Обход замедления YouTube, Discord и Telegram. Бесплатно, без регистрации, прямо на устройстве.**
+**Обход замедления YouTube, Discord и Telegram и бесплатный WARP для заблокированных сайтов. Без регистрации, прямо на устройстве.**
 
 [![Релиз](https://img.shields.io/github/v/release/TABURELTER/Kometfy?label=%D1%80%D0%B5%D0%BB%D0%B8%D0%B7&color=a3e635)](https://github.com/TABURELTER/Kometfy/releases/latest)
 [![Лицензия ядра](https://img.shields.io/badge/%D1%8F%D0%B4%D1%80%D0%BE-GPL--3.0-4f86ff)](LICENSE)
@@ -24,22 +24,33 @@
 |---|---|---|
 | **Windows** | Windows 10 и 11, 64 бит | [Установщик](https://kometfy.com/download/windows) |
 | **macOS** | macOS 13 и новее, Apple Silicon | [Образ DMG](https://kometfy.com/download/macos) |
-| **Android** | Android 8 и новее | [Файл APK](https://kometfy.com/download/android) |
+| **Android** | Android 8 и новее, телефоны и Android TV, 64 и 32 бит | [Файл APK](https://kometfy.com/download/android) |
 
 Все версии и что в них изменилось: [релизы](https://github.com/TABURELTER/Kometfy/releases). Новые версии приложение
 находит само и ставит только файл с подписью проекта.
 
-## Три режима
+## Режимы
 
 | | Нужно | Что происходит |
 |---|---|---|
-| **Бесплатно** | ничего | Обход замедления YouTube и Discord идёт на вашем устройстве: Zapret на Windows, byedpi на Android и macOS. Ускоритель Telegram, блокировка рекламы. IP остаётся вашим. |
-| **Умный** | ключ VPN от вашего провайдера | Заблокированное идёт через VPN, банки, госуслуги и остальные сайты напрямую. |
-| **Весь VPN** | ключ VPN от вашего провайдера | Весь трафик через сервер. |
+| **Бесплатно: Zapret** | ничего | Обход замедления YouTube и Discord идёт на вашем устройстве, без лимита: Zapret 2 на Windows, byedpi на Android и macOS. Ускоритель Telegram, блокировка рекламы, DNS для игр. IP остаётся вашим. |
+| **Бесплатно: WARP** | ничего | Заблокированные зарубежные сайты идут через Cloudflare WARP, российские сайты, банки, игры и домашняя сеть — напрямую. 500 МБ в день, сброс в 00:00 по Москве; потом WARP не отключается, а работает на 800 кбит/с. |
+| **Умный** | ключ VPN или Kometfy PRO | Заблокированное идёт через VPN, банки, госуслуги и остальные сайты напрямую. |
+| **Весь VPN** | ключ VPN или Kometfy PRO | Весь трафик через сервер. |
 
-Kometfy не продаёт ни серверов, ни подписок. Он понимает ссылки и ключи `vless://`, `vmess://`, `trojan://`, `ss://`,
+Движок бесплатного режима переключается прямо на главном экране. За каждый включённый переключатель анонимной статистики
+WARP даёт ещё 100 МБ в день.
+
+**Kometfy PRO** открывает WARP в режимах «Умный» и «Весь VPN», в профилях и цепочках, двойной WARP (WARP внутри WARP) и
+выбор точки выхода. PRO и дополнительный трафик WARP дают промокоды; несколько кодов складываются.
+
+Kometfy не продаёт серверов. Он понимает ссылки и ключи `vless://`, `vmess://`, `trojan://`, `ss://`,
 `hysteria2://`, `tuic://`, `anytls://`, конфиги WireGuard и AmneziaWG, подписки Clash и показывает остаток трафика и срок
 подписки.
+
+**Ссылки `kometfy://`.** Ключ, подписку или промокод можно отдать одной ссылкой: приложение откроется и спросит, добавить ли
+их. Telegram не делает свои схемы кликабельными, поэтому в постах ссылка идёт через `https://api.kometfy.com/open#…`:
+часть после `#` не уходит на сервер, страница передаёт её приложению.
 
 <table>
   <tr>
@@ -51,12 +62,14 @@ Kometfy не продаёт ни серверов, ни подписок. Он �
 
 ## Что здесь открыто
 
-Kometfy состоит из закрытого интерфейса и открытого сетевого ядра. В этом репозитории ядро, то есть всё, что
-приложение делает с вашим трафиком. Его можно прочитать и собрать самому.
+Kometfy состоит из закрытого интерфейса и открытого сетевого ядра. В этом репозитории ядро: ссылки и подписки, запуск
+сетевых движков, TUN, обход DPI, мост Telegram и всё, что уходит на сервер Kometfy. Его можно прочитать и собрать самому.
+Модуль WARP (аккаунты, квота, ограничение скорости) и прокси Zapret 2 входят в закрытую часть приложения.
 
 ```mermaid
 flowchart LR
   ui["Интерфейс Kometfy<br>(закрыт)"] --> core["Ядро prism-connect<br>(открыто, GPL-3.0)"]
+  ui --> warp["WARP и Zapret 2<br>(закрыты)"]
   core --> engines["mihomo, Xray"]
   core --> dpi["Zapret, byedpi"]
   core --> tg["Мост Telegram"]
@@ -119,15 +132,18 @@ minisign -Vm Kometfy_1.0.0_x64-setup.exe -x setup.minisig -P RWRPHHvqa8knM07dYob
 
 **Kometfy gets YouTube, Discord and Telegram past throttling, free, with no sign-up, right on your device.**
 
-Kometfy is an app for Windows 10/11, macOS 13+ on Apple Silicon and Android 8+ ([download](https://kometfy.com/#download)).
-It has three modes:
+Kometfy is an app for Windows 10/11, macOS 13+ on Apple Silicon and Android 8+, phones and Android TV
+([download](https://kometfy.com/#download)). Its modes:
 
-- **Free** needs nothing. DPI bypass runs on the device (Zapret on Windows, byedpi on Android and macOS), with a
-  Telegram accelerator and ad blocking. Your IP stays yours.
-- **Smart** needs a VPN key from your provider. Blocked services go through the VPN and everything else goes direct.
+- **Free: Zapret** needs nothing. Unlimited DPI bypass runs on the device (Zapret 2 on Windows, byedpi on Android and
+  macOS), with a Telegram accelerator and ad blocking. Your IP stays yours.
+- **Free: WARP** needs nothing. Blocked foreign sites go through Cloudflare WARP, Russian sites stay direct. 500 MB a
+  day, reset at 00:00 Moscow time; after that WARP stays on at 800 kbps.
+- **Smart** needs a VPN key from your provider or Kometfy PRO. Blocked services go through the VPN, everything else
+  goes direct.
 - **Full VPN** sends all traffic through the server.
 
-Kometfy sells no servers or subscriptions.
+Kometfy sells no servers. A `kometfy://` link adds a key, a subscription or a promo code after you confirm it.
 
 This repository holds the app's network core, `crates/prism-connect`, under GPL-3.0: everything the app does with your
 traffic. The core covers:
@@ -139,6 +155,8 @@ traffic. The core covers:
 - the Telegram bridge;
 - the macOS network helper;
 - in `remote.rs` and `probes.rs`, everything the app sends to Kometfy's server and under which consent.
+
+The WARP module (accounts, quota, throttling) and the Zapret 2 proxy are part of the closed app.
 
 Nothing is sent before the welcome screen asks, and every kind of data has its own switch. The server's address comes
 from the app build at start (`builtin.rs`), so a core built from here talks to no server.
