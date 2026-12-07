@@ -122,6 +122,7 @@ fn equal_plist(a: Option<&[u8]>, b: Option<&[u8]>) -> Result<bool, &'static str>
 /// Owns a locked preferences session. Drop never commits changes.
 pub struct Transaction { prefs: Owned, isolated: bool, locked: bool, _authorization: Option<Authorization> }
 
+#[allow(dead_code)]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Restore { AlreadyRestored, Staged, Conflict }
 
@@ -205,6 +206,7 @@ impl Transaction {
         Ok(true)
     }
 
+    #[allow(dead_code)]
     pub fn restore(&self, path: &str, before: Option<&[u8]>, applied: Option<&[u8]>) -> Result<Restore, &'static str> {
         let current = self.get(path)?;
         if equal_plist(current.as_deref(), before)? { return Ok(Restore::AlreadyRestored) }

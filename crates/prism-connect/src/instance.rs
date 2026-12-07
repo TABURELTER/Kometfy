@@ -110,7 +110,7 @@ mod platform {
         let dir = std::env::var_os("HOME").map(std::path::PathBuf::from)?
             .join("Library/Application Support").join(crate::channel::NOW.data_dir);
         fs::create_dir_all(&dir).ok()?;
-        let file = OpenOptions::new().read(true).write(true).create(true).open(dir.join("instance.lock")).ok()?;
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("instance.lock")).ok()?;
         let start = Instant::now();
         loop {
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {

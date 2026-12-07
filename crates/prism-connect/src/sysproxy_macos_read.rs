@@ -32,8 +32,11 @@ unsafe extern "C" {
     fn SCNetworkSetCopyServices(set: CfRef) -> CfRef;
     fn SCNetworkServiceCopyAll(prefs: CfRef) -> CfRef;
     fn SCNetworkServiceGetServiceID(service: CfRef) -> CfRef;
+    #[cfg(test)]
     fn SCNetworkServiceGetName(service: CfRef) -> CfRef;
+    #[cfg(test)]
     fn SCNetworkServiceGetInterface(service: CfRef) -> CfRef;
+    #[cfg(test)]
     fn SCNetworkInterfaceGetBSDName(interface: CfRef) -> CfRef;
     fn SCNetworkServiceCopyProtocol(service: CfRef, protocol_type: CfRef) -> CfRef;
     fn SCNetworkProtocolGetConfiguration(protocol: CfRef) -> CfRef;
@@ -159,7 +162,7 @@ fn snapshots(all: bool) -> Result<Vec<ServiceSnapshot>, &'static str> {
         if services.is_null() { return Err("could not list network services") }
         let services = Owned(services);
         let count = CFArrayGetCount(services.0);
-        if count < 0 || count > 1024 { return Err("invalid network service count") }
+        if !(0..=1024).contains(&count) { return Err("invalid network service count") }
         let mut result = Vec::with_capacity(count as usize);
         for i in 0..count {
             let service = CFArrayGetValueAtIndex(services.0, i);

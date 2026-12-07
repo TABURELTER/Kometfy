@@ -36,6 +36,12 @@ pub trait AndroidVpn: Send + Sync {
     fn is_active(&self) -> Fut<Option<bool>> {
         Box::pin(async { Ok(None) })
     }
+    /// Live tunnel status paired with a monotonic network-generation counter from Android
+    /// `ConnectivityManager` callbacks.
+    fn vpn_status(&self) -> Fut<Option<(bool, u64)>> {
+        let fut = self.is_active();
+        Box::pin(async move { Ok(fut.await?.map(|active| (active, 0))) })
+    }
     /// The link the device is on now (`wifi`, `cellular`, `ethernet`, `other`, "" unknown) and, on a mobile link,
     /// the SIM's operator name ("MTS RUS"); for the statistics and the remote tests the user agreed to.
     fn network(&self) -> Fut<(String, String)> {

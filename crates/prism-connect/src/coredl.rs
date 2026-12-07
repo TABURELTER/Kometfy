@@ -18,14 +18,28 @@ use crate::{
 
 const API: &str = "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest";
 const XRAY_API: &str = "https://api.github.com/repos/XTLS/Xray-core/releases/latest";
-/// The one Windows build the app installs for Xray (x64).
+const WEB_LATEST_MIHOMO: &str = "https://github.com/MetaCubeX/mihomo/releases/latest";
+const WEB_LATEST_XRAY: &str = "https://github.com/XTLS/Xray-core/releases/latest";
+/// The platform build the app installs for Xray.
 #[cfg(windows)]
 const XRAY_ASSET: &str = "Xray-windows-64.zip";
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const XRAY_ASSET: &str = "Xray-macos-arm64-v8a.zip";
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 const XRAY_ASSET: &str = "Xray-macos-64.zip";
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const XRAY_ASSET: &str = "Xray-linux-64.zip";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const XRAY_ASSET: &str = "Xray-linux-arm64-v8a.zip";
+#[cfg(all(target_os = "linux", target_arch = "arm"))]
+const XRAY_ASSET: &str = "Xray-linux-arm32-v7a.zip";
+#[cfg(all(target_os = "linux", target_arch = "mips"))]
+const XRAY_ASSET: &str = "Xray-linux-mips32le.zip";
+#[cfg(not(any(
+    windows,
+    all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")),
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm", target_arch = "mips"))
+)))]
 const XRAY_ASSET: &str = "unsupported";
 
 /// The two cores the app can download.
@@ -50,7 +64,7 @@ pub struct Release {
 }
 
 /// `mihomo-windows-amd64-v1.19.33.zip`, but not the `-compatible`, `-go120` or `-v3-` builds.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 fn is_plain_amd64(name: &str) -> bool {
     let Some(ver) = name
         .strip_prefix("mihomo-windows-amd64-v")
@@ -61,7 +75,7 @@ fn is_plain_amd64(name: &str) -> bool {
     ver.chars().next().is_some_and(|c| c.is_ascii_digit()) && ver.chars().all(|c| c.is_ascii_digit() || c == '.')
 }
 
-/// Pick the right Windows asset out of the GitHub "latest release" JSON.
+/// Pick the right platform asset out of the GitHub "latest release" JSON.
 pub fn pick_asset(release: &Value) -> Option<Release> {
     #[cfg(windows)]
     return pick(release, is_plain_amd64);
@@ -69,6 +83,14 @@ pub fn pick_asset(release: &Value) -> Option<Release> {
     return pick(release, |n| is_plain_macos(n, "arm64"));
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     return pick(release, |n| is_plain_macos(n, "amd64"));
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    return pick(release, |n| is_plain_linux(n, "amd64"));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    return pick(release, |n| is_plain_linux(n, "arm64"));
+    #[cfg(all(target_os = "linux", target_arch = "arm"))]
+    return pick(release, |n| is_plain_linux(n, "armv7"));
+    #[cfg(all(target_os = "linux", target_arch = "mips"))]
+    return pick(release, |n| is_plain_linux(n, "mipsle-softfloat"));
     #[allow(unreachable_code)]
     {
         let _ = release;
@@ -80,6 +102,14 @@ pub fn pick_asset(release: &Value) -> Option<Release> {
 fn is_plain_macos(name: &str, arch: &str) -> bool {
     let prefix = format!("mihomo-darwin-{arch}-v");
     name.strip_prefix(&prefix).and_then(|s| s.strip_suffix(".gz"))
+        .is_some_and(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn is_plain_linux(name: &str, arch: &str) -> bool {
+    let prefix = format!("mihomo-linux-{arch}-v");
+    name.strip_prefix(&prefix)
+        .and_then(|s| s.strip_suffix(".gz"))
         .is_some_and(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
@@ -129,20 +159,152 @@ pub async fn latest_of(kind: Kind, proxy: Option<&str>) -> Result<Release> {
         Kind::Mihomo => (API, "mihomo"),
         Kind::Xray => (XRAY_API, "Xray"),
     };
-    let resp = client(proxy)?
+    let api_err = match client(proxy)?
         .get(api)
         .header("Accept", "application/vnd.github+json")
         .send()
-        .await?;
-    if !resp.status().is_success() {
-        return Err(Error::msg(format!("GitHub answered {}", resp.status())));
-    }
-    let json: Value = resp.json().await?;
-    let found = match kind {
-        Kind::Mihomo => pick_asset(&json),
-        Kind::Xray => pick_xray_asset(&json),
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            let json: Value = resp.json().await?;
+            let found = match kind {
+                Kind::Mihomo => pick_asset(&json),
+                Kind::Xray => pick_xray_asset(&json),
+            };
+            return found
+                .ok_or_else(|| Error::msg(format!("the latest {name} release has no build for this platform")));
+        }
+        Ok(resp) => Error::msg(format!("GitHub answered {}", resp.status())),
+        Err(e) => Error::from(e),
     };
-    found.ok_or_else(|| Error::msg(format!("the latest {name} release has no build for this platform")))
+    // Unauthenticated api.github.com is strictly rate-limited (60 req/hr per IP), so users on shared ISP
+    // CGNAT / VPN IPs frequently hit 403 Forbidden. Fall back to the web /releases/latest redirect, which
+    // has no API rate limit and deterministically names the exact release tag and asset URL.
+    latest_via_redirect(kind, proxy).await.or(Err(api_err))
+}
+
+fn tag_from_redirect_url(url: &str) -> Option<String> {
+    let (_, tail) = url.split_once("/releases/tag/")?;
+    let tag = tail.split(['?', '#', '/']).next()?.trim();
+    (!tag.is_empty()).then(|| tag.to_string())
+}
+
+fn release_from_tag(kind: Kind, tag: &str) -> Option<Release> {
+    let (repo, asset) = match kind {
+        Kind::Mihomo => {
+            let file = if cfg!(windows) {
+                format!("mihomo-windows-amd64-{tag}.zip")
+            } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                format!("mihomo-darwin-arm64-{tag}.gz")
+            } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+                format!("mihomo-darwin-amd64-{tag}.gz")
+            } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                format!("mihomo-linux-amd64-{tag}.gz")
+            } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+                format!("mihomo-linux-arm64-{tag}.gz")
+            } else if cfg!(all(target_os = "linux", target_arch = "arm")) {
+                format!("mihomo-linux-armv7-{tag}.gz")
+            } else if cfg!(all(target_os = "linux", target_arch = "mips")) {
+                format!("mihomo-linux-mipsle-softfloat-{tag}.gz")
+            } else {
+                return None;
+            };
+            ("MetaCubeX/mihomo", file)
+        }
+        Kind::Xray => {
+            if XRAY_ASSET == "unsupported" {
+                return None;
+            }
+            ("XTLS/Xray-core", XRAY_ASSET.to_string())
+        }
+    };
+    Some(Release {
+        tag: tag.to_string(),
+        url: format!("https://github.com/{repo}/releases/download/{tag}/{asset}"),
+        size: 0,
+        sha256: None,
+    })
+}
+
+fn is_valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn parse_dgst_sha256(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("SHA2-256")
+            .or_else(|| trimmed.strip_prefix("SHA256")) else { continue };
+        // Handle both `SHA2-256= <hex>` and `SHA2-256(file)= <hex>` formats.
+        let Some((_, rhs)) = rest.split_once('=') else { continue };
+        let hex = rhs.trim().to_ascii_lowercase();
+        if is_valid_sha256(&hex) {
+            return Some(hex);
+        }
+    }
+    None
+}
+
+fn parse_expanded_assets_sha256(html: &str, asset_name: &str) -> Option<String> {
+    let needle = format!("/{asset_name}\"");
+    let pos = html.find(&needle).or_else(|| html.find(&format!("/{asset_name}'")))?;
+    let tail = &html[pos..];
+    let block = tail.split_once("</li>").map_or(tail, |(before, _)| before);
+    let (_, after_prefix) = block.split_once("sha256:")?;
+    let hex: String = after_prefix
+        .bytes()
+        .take_while(|b| b.is_ascii_hexdigit())
+        .map(|b| (b as char).to_ascii_lowercase())
+        .collect();
+    is_valid_sha256(&hex).then_some(hex)
+}
+
+async fn resolve_redirect_sha256(kind: Kind, tag: &str, asset_url: &str, proxy: Option<&str>) -> Result<String> {
+    let parsed = match kind {
+        Kind::Xray => {
+            let bytes = fetch(&format!("{asset_url}.dgst"), proxy, 64 * 1024, &|_, _| {}).await?;
+            parse_dgst_sha256(&String::from_utf8_lossy(&bytes))
+        }
+        Kind::Mihomo => {
+            let asset_name = asset_url
+                .rsplit('/')
+                .next()
+                .ok_or_else(|| Error::msg("invalid mihomo release URL"))?;
+            let url = format!("https://github.com/MetaCubeX/mihomo/releases/expanded_assets/{tag}");
+            let bytes = fetch(&url, proxy, 2 * 1024 * 1024, &|_, _| {}).await?;
+            parse_expanded_assets_sha256(&String::from_utf8_lossy(&bytes), asset_name)
+        }
+    };
+    parsed.ok_or_else(|| Error::msg("could not retrieve SHA-256 checksum for the release; refusing to install"))
+}
+
+async fn latest_via_redirect(kind: Kind, proxy: Option<&str>) -> Result<Release> {
+    let latest_url = match kind {
+        Kind::Mihomo => WEB_LATEST_MIHOMO,
+        Kind::Xray => WEB_LATEST_XRAY,
+    };
+    let mut b = reqwest::Client::builder()
+        .user_agent(UA)
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none());
+    b = match proxy {
+        Some(p) => b.proxy(reqwest::Proxy::all(p)?),
+        None => b.no_proxy(),
+    };
+    let resp = b.build()?.head(latest_url).send().await?;
+    let location = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| Error::msg("GitHub latest redirect had no Location header"))?;
+    let tag = tag_from_redirect_url(location)
+        .ok_or_else(|| Error::msg(format!("unexpected GitHub release redirect: {location}")))?;
+    let mut rel = release_from_tag(kind, &tag)
+        .ok_or_else(|| Error::msg("the latest release has no build for this platform"))?;
+    rel.sha256 = Some(resolve_redirect_sha256(kind, &tag, &rel.url, proxy).await?);
+    Ok(rel)
 }
 
 /// A release of the app itself, as the Tauri updater's `latest.json` announces it.
@@ -221,25 +383,22 @@ fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Download the release zip and check it against the digest GitHub publishes.
+/// Download the release archive and check it against the published SHA-256 digest on all platforms.
 pub async fn download(rel: &Release, proxy: Option<&str>, progress: impl Fn(u64, u64) + Send + Sync) -> Result<Vec<u8>> {
-    #[cfg(target_os = "macos")]
-    if rel.sha256.is_none() {
-        return Err(Error::msg("the release has no published SHA-256 checksum; refusing to install"));
-    }
+    let Some(want) = rel.sha256.as_deref().filter(|s| is_valid_sha256(s)) else {
+        return Err(Error::msg("the release has no valid SHA-256 checksum; refusing to install"));
+    };
     let bytes = fetch(&rel.url, proxy, MAX_CORE_BYTES, &progress).await?;
-    if let Some(want) = &rel.sha256 {
-        let got = sha256_hex(&bytes);
-        if &got != want {
-            return Err(Error::msg("the downloaded core does not match its published checksum, nothing was installed"));
-        }
+    let got = sha256_hex(&bytes);
+    if got != want {
+        return Err(Error::msg("the downloaded core does not match its published checksum, nothing was installed"));
     }
     Ok(bytes)
 }
 
-/// The single `.exe` inside the release zip.
+/// Extract the platform executable from a `.gz` (macOS/Linux mihomo) or `.zip` (Windows / Xray).
 pub fn extract_exe(zip_bytes: &[u8]) -> Result<Vec<u8>> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if zip_bytes.starts_with(&[0x1f, 0x8b]) {
         let mut decoder = flate2::read::GzDecoder::new(zip_bytes).take(MAX_CORE_BYTES * 2 + 1);
         let mut buf = Vec::new();
@@ -250,8 +409,12 @@ pub fn extract_exe(zip_bytes: &[u8]) -> Result<Vec<u8>> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).map_err(|e| Error::msg(format!("bad zip: {e}")))?;
     for i in 0..archive.len() {
         let f = archive.by_index(i).map_err(|e| Error::msg(format!("bad zip: {e}")))?;
-        let name = f.name().to_lowercase();
-        let wanted = if cfg!(windows) { name.ends_with(".exe") } else { name == "xray" };
+        let name = f.name().map_err(|e| Error::msg(format!("bad zip: {e}")))?.to_lowercase();
+        let wanted = if cfg!(windows) {
+            name.ends_with(".exe")
+        } else {
+            name == "xray" || name == "mihomo"
+        };
         if wanted && f.size() < MAX_CORE_BYTES * 2 {
             let mut buf = Vec::with_capacity(f.size() as usize);
             f.take(MAX_CORE_BYTES * 2 + 1).read_to_end(&mut buf)?;
@@ -268,6 +431,8 @@ fn valid_executable(exe: &[u8]) -> bool {
     return exe.starts_with(b"MZ");
     #[cfg(target_os = "macos")]
     return exe.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]);
+    #[cfg(target_os = "linux")]
+    return exe.starts_with(b"\x7fELF");
     #[allow(unreachable_code)]
     false
 }
@@ -360,7 +525,9 @@ mod tests {
     }
 
     use super::*;
+    #[cfg(windows)]
     use serde_json::json;
+    #[cfg(windows)]
     use std::io::Write;
 
     #[cfg(windows)]
@@ -467,5 +634,85 @@ mod tests {
         assert!(is_plain_macos("mihomo-darwin-amd64-v1.19.33.gz", "amd64"));
         assert!(!is_plain_macos("mihomo-darwin-arm64-go124-v1.19.33.gz", "arm64"));
         assert!(!is_plain_macos("mihomo-darwin-amd64-v3-v1.19.33.gz", "amd64"));
+    }
+
+    #[test]
+    fn matches_only_plain_linux_assets() {
+        assert!(is_plain_linux("mihomo-linux-amd64-v1.19.33.gz", "amd64"));
+        assert!(is_plain_linux("mihomo-linux-arm64-v1.19.33.gz", "arm64"));
+        assert!(is_plain_linux("mihomo-linux-armv7-v1.19.33.gz", "armv7"));
+        assert!(is_plain_linux("mihomo-linux-mipsle-softfloat-v1.19.33.gz", "mipsle-softfloat"));
+        assert!(!is_plain_linux("mihomo-linux-amd64-compatible-v1.19.33.gz", "amd64"));
+        assert!(!is_plain_linux("mihomo-linux-amd64-v3-v1.19.33.gz", "amd64"));
+        assert!(!is_plain_linux("mihomo-linux-amd64-go120-v1.19.33.gz", "amd64"));
+    }
+
+    #[test]
+    fn redirect_fallback_extracts_tag_and_asset_url() {
+        assert_eq!(
+            tag_from_redirect_url("https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.34").as_deref(),
+            Some("v1.19.34")
+        );
+        assert_eq!(
+            tag_from_redirect_url("https://github.com/XTLS/Xray-core/releases/tag/v26.11.9?foo=1").as_deref(),
+            Some("v26.11.9")
+        );
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let r = release_from_tag(Kind::Mihomo, "v1.19.34").expect("desktop release");
+            assert_eq!(r.tag, "v1.19.34");
+            assert!(r.url.starts_with("https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-"));
+        }
+    }
+
+    #[tokio::test]
+    async fn download_refuses_missing_or_malformed_sha256() {
+        let none_rel = Release {
+            tag: "v1.19.34".into(),
+            url: "https://127.0.0.1:1/never-fetched".into(),
+            size: 100,
+            sha256: None,
+        };
+        let err = download(&none_rel, None, |_, _| {}).await.unwrap_err().to_string();
+        assert!(err.contains("SHA-256"), "unexpected error: {err}");
+
+        let short_rel = Release { sha256: Some("abcdef".into()), ..none_rel };
+        let err = download(&short_rel, None, |_, _| {}).await.unwrap_err().to_string();
+        assert!(err.contains("SHA-256"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn parses_xray_dgst_sha256() {
+        let dgst = "MD5= d41d8cd98f00b204e9800998ecf8427e\nSHA2-256= 2E04A9995A6F2AD1B28C0BB25C708ECB2695E43A1C9C7889C4B6AC2B48CF7A6A\n";
+        assert_eq!(
+            parse_dgst_sha256(dgst).as_deref(),
+            Some("2e04a9995a6f2ad1b28c0bb25c708ecb2695e43a1c9c7889c4b6ac2b48cf7a6a")
+        );
+        let openssl = "SHA2-256(Xray-windows-64.zip)= BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD\n";
+        assert_eq!(
+            parse_dgst_sha256(openssl).as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert!(parse_dgst_sha256("SHA2-256= tooshort\n").is_none());
+    }
+
+    #[test]
+    fn parses_github_expanded_assets_sha256() {
+        let html = r#"
+        <ul>
+          <li>
+            <a href="/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-linux-amd64-v1.19.34.gz">other</a>
+            <span>sha256:1111111111111111111111111111111111111111111111111111111111111111</span>
+          </li>
+          <li>
+            <a href="/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-windows-amd64-v1.19.34.zip">win</a>
+            <clipboard-copy value="sha256:AABBCCDD00112233445566778899AABBCCDDEEFF00112233445566778899AABB"></clipboard-copy>
+          </li>
+        </ul>"#;
+        assert_eq!(
+            parse_expanded_assets_sha256(html, "mihomo-windows-amd64-v1.19.34.zip").as_deref(),
+            Some("aabbccdd00112233445566778899aabbccddeeff00112233445566778899aabb")
+        );
+        assert!(parse_expanded_assets_sha256(html, "missing.zip").is_none());
     }
 }

@@ -9,6 +9,11 @@
 [![Релиз](https://img.shields.io/github/v/release/TABURELTER/Kometfy?label=%D1%80%D0%B5%D0%BB%D0%B8%D0%B7&color=a3e635)](https://github.com/TABURELTER/Kometfy/releases/latest)
 [![Лицензия ядра](https://img.shields.io/badge/%D1%8F%D0%B4%D1%80%D0%BE-GPL--3.0-4f86ff)](LICENSE)
 [![Платформы](https://img.shields.io/badge/Windows%20%C2%B7%20macOS%20%C2%B7%20Android-1b232e)](https://kometfy.com/#download)
+<br>
+[![Тесты](https://github.com/TABURELTER/Kometfy/actions/workflows/ci.yml/badge.svg)](https://github.com/TABURELTER/Kometfy/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/TABURELTER/Kometfy/actions/workflows/codeql.yml/badge.svg)](https://github.com/TABURELTER/Kometfy/actions/workflows/codeql.yml)
+[![Зависимости и секреты](https://github.com/TABURELTER/Kometfy/actions/workflows/security.yml/badge.svg)](https://github.com/TABURELTER/Kometfy/actions/workflows/security.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/TABURELTER/Kometfy/badge)](https://scorecard.dev/viewer/?uri=github.com/TABURELTER/Kometfy)
 
 [Скачать](https://kometfy.com/#download) · [Сайт](https://kometfy.com) · [Канал в Telegram](https://t.me/Kometfy) · [Релизы](https://github.com/TABURELTER/Kometfy/releases) · [English](#english)
 
@@ -49,8 +54,8 @@ Kometfy не продаёт серверов. Он понимает ссылки
 подписки.
 
 **Ссылки `kometfy://`.** Ключ, подписку или промокод можно отдать одной ссылкой: приложение откроется и спросит, добавить ли
-их. Telegram не делает свои схемы кликабельными, поэтому в постах ссылка идёт через `https://api.kometfy.com/open#…`:
-часть после `#` не уходит на сервер, страница передаёт её приложению.
+их. Telegram не делает свои схемы кликабельными, поэтому в постах ссылка идёт через веб-страницу
+Kometfy с кодом после `#`: эта часть не уходит на сервер, страница передаёт её приложению.
 
 <table>
   <tr>
@@ -113,6 +118,16 @@ cargo test -p prism-connect --lib
 base64 -d Kometfy_1.0.0_x64-setup.exe.sig > setup.minisig
 minisign -Vm Kometfy_1.0.0_x64-setup.exe -x setup.minisig -P RWRPHHvqa8knM07dYob66FrtMB9xtznFHRKoGvO/59QL2AXA0qj3HDeD
 ```
+
+### Автоматические проверки
+
+- **CodeQL** ищет уязвимости в ядре (Rust), в byedpi (C) и в самих workflow — на каждое изменение и раз в неделю.
+- **cargo audit** и **cargo deny** сверяют зависимости с базой уязвимостей RustSec; исключения объяснены в
+  [`deny.toml`](deny.toml).
+- **gitleaks** ищет ключи и пароли во всей истории репозитория.
+- **OpenSSF Scorecard** оценивает практики безопасности проекта; **Dependabot** присылает обновления зависимостей.
+- Каждый релиз проверяется антивирусом **ClamAV** и движками **VirusTotal**
+  ([`release-scan.yml`](.github/workflows/release-scan.yml)), рядом публикуются SHA-256 файлов.
 
 ## Связь
 

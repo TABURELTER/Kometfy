@@ -6,9 +6,11 @@
 #[cfg(target_os = "android")]
 pub mod android;
 pub mod builtin;
+pub mod byedpi;
 pub mod chain;
 pub mod channel;
 pub mod reset;
+pub mod incidents;
 pub mod journal;
 pub mod watchdog;
 pub mod config;
@@ -19,6 +21,7 @@ pub mod diagnostics;
 pub mod doh;
 pub mod discover;
 pub mod dpi;
+pub mod dpi_backend;
 pub mod elevate;
 pub mod error;
 pub mod happ;
@@ -26,7 +29,12 @@ pub mod instance;
 pub mod lan;
 #[cfg(windows)]
 pub mod launch;
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+#[path = "launch_linux.rs"]
+pub mod launch;
+#[cfg(all(test, not(target_os = "linux")))]
+mod launch_linux;
+#[cfg(not(any(windows, target_os = "linux")))]
 #[path = "launch_other.rs"]
 pub mod launch;
 pub mod links;
@@ -34,13 +42,16 @@ pub mod logfile;
 pub mod manager;
 pub mod metrics;
 pub mod mihomo;
+pub mod network_watch;
 pub mod opener;
 pub mod paths;
 pub mod probes;
 pub mod profiles;
+pub mod pulse;
 pub mod remote;
 pub mod rules;
 pub mod settings;
+pub mod smart_probe;
 pub mod subscription;
 pub mod tgbridge;
 #[cfg(any(target_os = "macos", test))]
@@ -86,14 +97,21 @@ pub mod macos_installer;
 pub(crate) mod macos_installer_client;
 #[cfg(any(target_os = "macos", all(test, unix)))]
 pub(crate) mod macos_proxy_session;
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+#[path = "sysproxy_linux.rs"]
+pub mod sysproxy;
+#[cfg(all(test, not(target_os = "linux")))]
+mod sysproxy_linux;
+#[cfg(not(any(windows, target_os = "linux")))]
 #[path = "sysproxy_other.rs"]
 pub mod sysproxy;
 mod util;
+pub mod warp;
+pub mod windivert;
 pub mod xray;
 pub mod xray_conf;
 pub mod zapret;
-pub mod byedpi;
+pub mod zapret2_proxy;
 
-pub use error::{Error, Result};
-pub use manager::{AppState, Emitter, Manager};
+pub use error::{Error, ErrorCode, Result};
+pub use manager::{AppState, ConfigSnapshot, Emitter, LiveStatus, Manager};

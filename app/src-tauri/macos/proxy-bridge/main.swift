@@ -152,7 +152,7 @@ private final class Session: NSObject, PrismProxyBridge {
         }
     }
     private func send(_ command: [String: Any], reply: @escaping (String) -> Void) {
-        queue.async { guard let channel = self.channel else { reply("not_open"); return }; reply(channel.request(command) ?? "recovery_required") }
+        queue.async { guard let channel = self.channel else { reply("not_open"); return }; reply(channel.request(command) ?? "{\"status\":\"recovery_required\",\"detail\":\"guard channel closed\"}") }
     }
     func enable(_ port: UInt16, bypass: String, reply: @escaping (String) -> Void) {
         guard port != 0, bypass.utf8.count <= 2048 else { reply("invalid_request"); return }

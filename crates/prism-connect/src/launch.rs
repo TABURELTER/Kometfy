@@ -78,7 +78,7 @@ fn install_script(exe: &Path) -> String {
          $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name\n\
          $action = New-ScheduledTaskAction -Execute $exe -Argument '{VIA_TASK}' -WorkingDirectory (Split-Path $exe)\n\
          $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest\n\
-         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances Parallel\n\
+         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances Parallel -Priority 4\n\
          Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $action -Principal $principal -Settings $settings -Description 'Starts PrismRoute with administrator rights without a UAC prompt' -Force | Out-Null\n"
     )
 }
@@ -142,6 +142,47 @@ pub fn run_task() -> Result<()> {
     }
 }
 
+// ---------------------------------------------------------------- process priority
+
+/// A program started by the task scheduler gets the task's priority, and its children inherit it. Tasks registered
+/// without `-Priority` run at 7 (`BELOW_NORMAL`): the WebView2 and mihomo processes ran below every other program,
+/// and after a cold boot the window took minutes to appear. Lift this process back to normal before it starts any.
+pub fn ensure_normal_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetPriorityClass, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
+        NORMAL_PRIORITY_CLASS,
+    };
+    // SAFETY: the pseudo-handle of the current process needs no closing and is always valid
+    unsafe {
+        let me = GetCurrentProcess();
+        let class = GetPriorityClass(me);
+        if class == BELOW_NORMAL_PRIORITY_CLASS || class == IDLE_PRIORITY_CLASS {
+            SetPriorityClass(me, NORMAL_PRIORITY_CLASS);
+        }
+    }
+}
+
+/// The task's `<Priority>` (Task Scheduler's default, 7, when the XML names none).
+fn task_priority_in(xml: &str) -> u8 {
+    xml.split_once("<Priority>")
+        .and_then(|(_, rest)| rest.split_once("</Priority>"))
+        .and_then(|(n, _)| n.trim().parse().ok())
+        .unwrap_or(7)
+}
+
+/// True when the registered task starts the program below normal priority (Task Scheduler levels 7–10).
+pub fn task_priority_low() -> bool {
+    let Ok(out) = Command::new("schtasks.exe")
+        .args(["/query", "/tn", TASK_NAME, "/xml"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return false;
+    };
+    // the XML may come as UTF-16: its tags are ASCII, so dropping the zero bytes is enough to find them
+    out.status.success() && task_priority_in(&String::from_utf8_lossy(&out.stdout).replace('\0', "")) >= 7
+}
+
 // ---------------------------------------------------------------- hand-over of arguments
 
 /// `schtasks /run` cannot pass arguments, so the intent (`--connect`, `--hidden`...) goes through a file.
@@ -159,7 +200,46 @@ pub fn take_args(dir: &Path) -> Vec<String> {
         .is_ok_and(|t| t.elapsed().is_ok_and(|e| e < Duration::from_secs(600)));
     let text = if fresh { std::fs::read_to_string(&f).unwrap_or_default() } else { String::new() };
     let _ = std::fs::remove_file(&f);
-    text.lines().map(str::trim).filter(|l| l.starts_with("--")).map(String::from).collect()
+    text.lines().map(str::trim).filter(|l| l.starts_with("--") || is_app_link(l)).map(String::from).collect()
+}
+
+// ---------------------------------------------------------------- kometfy:// links (a key from a Telegram post)
+
+/// A kometfy:// link the system started this program with.
+pub fn is_app_link(s: &str) -> bool {
+    s.len() <= 8000 && s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("kometfy:"))
+}
+
+/// A second launch with a link hands it to the running copy through a file, then asks that copy to show itself.
+pub fn stash_link(dir: &Path, link: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(dir.join("open.link"), link);
+}
+
+/// What `stash_link` left, once; ignored when older than ten minutes.
+pub fn take_link(dir: &Path) -> Option<String> {
+    let f = dir.join("open.link");
+    let fresh = std::fs::metadata(&f).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e < Duration::from_secs(600)));
+    let text = fresh.then(|| std::fs::read_to_string(&f).ok()).flatten();
+    let _ = std::fs::remove_file(&f);
+    text.map(|t| t.trim().to_string()).filter(|t| is_app_link(t))
+}
+
+/// The kometfy:// scheme for this user (no admin needed): a link opens this program with the link as its argument.
+/// Only for the installed copy, so a test build elsewhere never takes the links over.
+pub fn register_url_scheme() -> Result<()> {
+    let exe = exe()?;
+    if !is_protected_location(&exe) {
+        return Ok(());
+    }
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(r"Software\Classes\kometfy")?;
+    key.set_value("", &"URL:Kometfy")?;
+    key.set_value("URL Protocol", &"")?;
+    let (icon, _) = key.create_subkey("DefaultIcon")?;
+    icon.set_value("", &format!("\"{}\",0", exe.display()))?;
+    let (cmd, _) = key.create_subkey(r"shell\open\command")?;
+    cmd.set_value("", &format!("\"{}\" \"%1\"", exe.display()))?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------- start with Windows (no admin needed)
@@ -187,6 +267,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_link_reaches_the_running_copy_once_and_survives_the_task() {
+        let dir = std::env::temp_dir().join(format!("kometfy-link-{}", std::process::id()));
+        stash_link(&dir, "kometfy://key/KMTF-AAAA-BBBB");
+        assert_eq!(take_link(&dir).as_deref(), Some("kometfy://key/KMTF-AAAA-BBBB"));
+        assert_eq!(take_link(&dir), None);
+        stash_link(&dir, "https://not-ours.example");
+        assert_eq!(take_link(&dir), None);
+        // through the scheduled task the link goes with the flags
+        stash_args(&dir, &["--connect".into(), "KOMETFY://key/x".into(), "junk".into()]);
+        assert_eq!(take_args(&dir), ["--connect", "KOMETFY://key/x"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn encoded_command_is_utf16le_base64() {
         // "A" -> 41 00 -> QQA=
         assert_eq!(ps_encode("A"), "QQA=");
@@ -197,6 +291,14 @@ mod tests {
         let s = install_script(Path::new(r"C:\Program Files\O'Neil\prismroute.exe"));
         assert!(s.contains(r"$exe = 'C:\Program Files\O''Neil\prismroute.exe'"));
         assert!(s.contains("-RunLevel Highest"));
+        assert!(s.contains("-Priority 4"), "the task scheduler's default 7 starts the app below normal");
+    }
+
+    #[test]
+    fn task_priority_defaults_to_seven_when_the_xml_names_none() {
+        assert_eq!(task_priority_in("<Settings><RunLevel>HighestAvailable</RunLevel></Settings>"), 7);
+        assert_eq!(task_priority_in("<Settings>\r\n  <Priority>4</Priority>\r\n</Settings>"), 4);
+        assert_eq!(task_priority_in("<Priority>x</Priority>"), 7);
     }
 
     #[test]

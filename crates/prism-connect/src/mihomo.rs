@@ -5,6 +5,7 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 #[cfg(windows)]
@@ -216,6 +217,10 @@ fn kill_on_close_job(child: &Child) -> Option<Job> {
             std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         );
         if set == 0 || AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) == 0 {
+            tracing::warn!(
+                "could not attach child pid {} to Windows kill-on-close job object",
+                child.id()
+            );
             CloseHandle(job);
             return None;
         }
@@ -325,6 +330,7 @@ impl Core {
         self.spawn_inner(cmd, sink, Some(TunHandoff::Channel(channel)), Some(supervisor)).map(|(pid, _)| pid)
     }
 
+    #[cfg_attr(target_os = "macos", allow(unused_mut))]
     fn spawn_inner(&self, mut cmd: Command, sink: LineSink, #[cfg(target_os = "macos")] descriptor: Option<TunHandoff>, #[cfg(target_os = "macos")] supervisor_path: Option<&Path>) -> Result<(u32, CoreIdentity)> {
         let mut g = self.inner.lock().unwrap();
         if let Some(r) = g.as_mut() {
@@ -335,7 +341,16 @@ impl Core {
         #[cfg(target_os = "macos")]
         let mut cmd = {
             use std::os::{fd::AsRawFd, unix::process::CommandExt};
-            let executable = match supervisor_path { Some(path) => path.to_path_buf(), None => std::env::current_exe()? };
+            let executable = match supervisor_path {
+                Some(path) => path.to_path_buf(),
+                #[cfg(debug_assertions)]
+                None => std::env::var_os("PRISM_TEST_SUPERVISOR")
+                    .map(std::path::PathBuf::from)
+                    .filter(|p| p.is_file())
+                    .unwrap_or(std::env::current_exe()?),
+                #[cfg(not(debug_assertions))]
+                None => std::env::current_exe()?,
+            };
             let mut supervisor = Command::new(executable);
             let (mode, fd) = match descriptor.as_ref() {
                 Some(TunHandoff::Direct(fd)) => ("--prism-supervise-core", Some(fd.as_raw_fd())),
@@ -432,6 +447,7 @@ impl Core {
     /// Only remove the exact instance that the caller started. The check and
     /// removal share one lock, so a replacement cannot be stopped by cleanup.
     #[cfg(any(test, target_os = "macos"))]
+    #[cfg_attr(not(feature = "macos-native-bridge"), allow(dead_code))]
     pub(crate) fn stop_if_identity(&self, identity: &CoreIdentity) -> bool {
         let taken = {
             let mut slot = self.inner.lock().unwrap();
@@ -505,18 +521,56 @@ impl Drop for Core {
     fn drop(&mut self) { self.stop(); }
 }
 
+/// Maximum time `mihomo -t` may spend checking a config before we kill it (guards against cold-boot
+/// network stalls when a profile references remote rule/proxy providers).
+const VALIDATE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Run `cmd` capturing stdout/stderr without pipe deadlocks, killing the child if it exceeds `timeout`.
+fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<std::process::Output> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let read_out = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout {
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+        }
+        buf
+    });
+    let read_err = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr {
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::msg(format!("core config check timed out after {} s", timeout.as_secs())));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: read_out.join().unwrap_or_default(),
+        stderr: read_err.join().unwrap_or_default(),
+    })
+}
+
 /// `mihomo -t`: validate a config without touching the running core.
 pub fn validate(bin: &Path, home: &Path, config: &Path) -> Result<()> {
     let mut cmd = Command::new(bin);
-    cmd.arg("-t")
-        .arg("-d")
-        .arg(home)
-        .arg("-f")
-        .arg(config)
-        .stdin(Stdio::null());
+    cmd.arg("-t").arg("-d").arg(home).arg("-f").arg(config);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd.output()?;
+    let out = run_with_timeout(cmd, VALIDATE_TIMEOUT)?;
     if out.status.success() {
         return Ok(());
     }
@@ -543,7 +597,7 @@ pub fn summarize_error(text: &str) -> String {
         .copied()
         .unwrap_or("core rejected the config");
     match pick.find("msg=\"") {
-        Some(i) => pick[i + 5..].trim_end_matches('"').replace("\\\"", "\"").to_string(),
+        Some(i) => pick[i + 5..].trim_end_matches('"').replace("\\\"", "\""),
         None => pick.to_string(),
     }
 }
@@ -568,10 +622,10 @@ pub fn not_ready(tail: &str, secs: u64) -> String {
 /// `v1.19.33`, `alpha-abc123`, ... from `mihomo -v`.
 pub fn version(bin: &Path) -> Option<String> {
     let mut cmd = Command::new(bin);
-    cmd.arg("-v").stdin(Stdio::null());
+    cmd.arg("-v");
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd.output().ok()?;
+    let out = run_with_timeout(cmd, Duration::from_secs(5)).ok()?;
     if !out.status.success() { return None; }
     let text = String::from_utf8_lossy(&out.stdout);
     let first = text.lines().next()?;
@@ -629,5 +683,27 @@ time=\"x\" level=info msg=\"Start initial provider whitelist\"";
     fn error_summary_extracts_msg() {
         let t = "time=\"2026\" level=info msg=\"start\"\ntime=\"2026\" level=error msg=\"proxy 0: unsupported\"\n";
         assert_eq!(summarize_error(t), "proxy 0: unsupported");
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn run_with_timeout_kills_hung_child() {
+        #[cfg(unix)]
+        let cmd = {
+            let mut c = Command::new("/bin/sleep");
+            c.arg("30");
+            c
+        };
+        #[cfg(windows)]
+        let cmd = {
+            let mut c = Command::new("ping.exe");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c.creation_flags(CREATE_NO_WINDOW);
+            c
+        };
+        let started = std::time::Instant::now();
+        let err = run_with_timeout(cmd, Duration::from_millis(150)).unwrap_err().to_string();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(started.elapsed() < Duration::from_secs(3), "took too long: {:?}", started.elapsed());
     }
 }

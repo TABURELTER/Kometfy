@@ -48,6 +48,9 @@ pub struct ProfileMeta {
     /// user's own, so a missing value means "custom".
     #[serde(default = "name_is_custom")]
     pub name_custom: bool,
+    /// Dedicated locally generated Cloudflare WARP profile subject to the built-in daily quota.
+    #[serde(default)]
+    pub is_warp: bool,
 }
 
 fn name_is_custom() -> bool {
@@ -170,6 +173,7 @@ mod tests {
             reports_url: None,
             remote_title: None,
             name_custom: custom,
+            is_warp: false,
         }
     }
 

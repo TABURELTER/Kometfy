@@ -187,10 +187,10 @@ pub fn info() -> Device {
     Device { hwid: hwid(), os: "Android", os_version, model }
 }
 
-/// Linux reads `machine-id`.
+/// Linux & OpenWrt: read `/etc/machine-id` (or fall back to router LAN MAC / hostname on OpenWrt).
 #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
 fn machine_seed() -> String {
-    ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+    ["/etc/machine-id", "/var/lib/dbus/machine-id", "/sys/class/net/br-lan/address", "/sys/class/net/eth0/address", "/etc/hostname"]
         .iter()
         .find_map(|p| std::fs::read_to_string(p).ok())
         .map(|s| s.trim().to_string())
@@ -198,9 +198,101 @@ fn machine_seed() -> String {
         .unwrap_or_else(|| "unknown-machine".into())
 }
 
+/// Parse `/etc/os-release` into `(is_openwrt, version_string)`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_os_release(text: &str) -> (bool, String) {
+    let mut id = String::new();
+    let mut name = String::new();
+    let mut version_id = String::new();
+    let mut pretty = String::new();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+        match k.trim() {
+            "ID" => id = val,
+            "NAME" => name = val,
+            "VERSION_ID" => version_id = val,
+            "PRETTY_NAME" => pretty = val,
+            _ => {}
+        }
+    }
+    let is_openwrt = id.eq_ignore_ascii_case("openwrt") || name.to_ascii_lowercase().contains("openwrt");
+    let ver = if !pretty.is_empty() {
+        pretty
+    } else if !name.is_empty() && !version_id.is_empty() {
+        format!("{name} {version_id}")
+    } else {
+        version_id
+    };
+    (is_openwrt, header_safe(&ver, 48))
+}
+
+/// Clean a raw Linux DMI / device-tree model string.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn clean_linux_model(raw: &str) -> String {
+    let cleaned = raw.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    let low = cleaned.to_ascii_lowercase();
+    if cleaned.is_empty()
+        || low.contains("to be filled by o.e.m.")
+        || low == "default string"
+        || low == "system product name"
+    {
+        return String::new();
+    }
+    header_safe(cleaned, 64)
+}
+
+/// True when running on an OpenWrt router (`/etc/openwrt_release` or `ID=openwrt` in `/etc/os-release`).
+pub fn is_openwrt() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if std::path::Path::new("/etc/openwrt_release").is_file() {
+            return true;
+        }
+        if let Ok(text) = std::fs::read_to_string("/etc/os-release") {
+            return parse_linux_os_release(&text).0;
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
 pub fn info() -> Device {
-    Device { hwid: hwid(), os: "Linux", os_version: String::new(), model: String::new() }
+    let (is_wrt, os_version) = std::fs::read_to_string("/etc/os-release")
+        .ok()
+        .map(|s| parse_linux_os_release(&s))
+        .unwrap_or_else(|| (std::path::Path::new("/etc/openwrt_release").is_file(), String::new()));
+    let model = std::fs::read_to_string("/proc/device-tree/model")
+        .ok()
+        .map(|s| clean_linux_model(&s))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let vendor = std::fs::read_to_string("/sys/devices/virtual/dmi/id/sys_vendor")
+                .ok()
+                .map(|s| clean_linux_model(&s))
+                .unwrap_or_default();
+            let prod = std::fs::read_to_string("/sys/devices/virtual/dmi/id/product_name")
+                .ok()
+                .map(|s| clean_linux_model(&s))
+                .unwrap_or_default();
+            let combined = [vendor, prod]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            (!combined.is_empty()).then(|| header_safe(&combined, 64))
+        })
+        .unwrap_or_default();
+    Device {
+        hwid: hwid(),
+        os: if is_wrt { "OpenWrt" } else { "Linux" },
+        os_version,
+        model,
+    }
 }
 
 /// The languages and the region of the person at this PC, as Windows keeps them for the user: the
@@ -239,7 +331,16 @@ pub fn system_langs() -> Vec<String> {
 
 #[cfg(not(windows))]
 pub fn system_langs() -> Vec<String> {
-    Vec::new()
+    let mut out = Vec::new();
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(v) = std::env::var(key) {
+            let code = v.split('.').next().unwrap_or("").trim().replace('_', "-");
+            if !code.is_empty() && !code.eq_ignore_ascii_case("c") && !code.eq_ignore_ascii_case("posix") {
+                out.push(code);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -276,6 +377,22 @@ mod tests {
         assert_eq!(d.hwid.len(), 32);
         #[cfg(windows)]
         assert!(d.os_version.starts_with("10."));
+    }
+
+    #[test]
+    fn parses_linux_and_openwrt_os_release_and_model() {
+        let ubuntu = "NAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nID=ubuntu\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\n";
+        let (wrt, ver) = parse_linux_os_release(ubuntu);
+        assert!(!wrt);
+        assert_eq!(ver, "Ubuntu 24.04.1 LTS");
+
+        let openwrt = "NAME=\"OpenWrt\"\nID=\"openwrt\"\nVERSION_ID=\"23.05.5\"\nPRETTY_NAME=\"OpenWrt 23.05.5\"\n";
+        let (wrt2, ver2) = parse_linux_os_release(openwrt);
+        assert!(wrt2);
+        assert_eq!(ver2, "OpenWrt 23.05.5");
+
+        assert_eq!(clean_linux_model("GL.iNet GL-MT6000\0"), "GL.iNet GL-MT6000");
+        assert_eq!(clean_linux_model("To be filled by O.E.M."), "");
     }
 }
 

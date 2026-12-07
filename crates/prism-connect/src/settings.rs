@@ -51,13 +51,23 @@ pub struct TunSettings {
 impl Default for TunSettings {
     fn default() -> Self {
         Self {
-            stack: "mixed".into(),
+            stack: default_tun_stack().into(),
             device: default_tun_device().into(),
             auto_route: true,
             strict_route: false,
             mtu: 1500,
             dns_hijack: true,
         }
+    }
+}
+
+/// On Linux and OpenWrt, mihomo's userspace `gvisor` stack handles TCP+UDP cleanly inside TUN
+/// without hitting kernel `mixed` stack / `rp_filter` rejections; Windows/macOS keep `mixed`.
+fn default_tun_stack() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "gvisor"
+    } else {
+        "mixed"
     }
 }
 
@@ -88,9 +98,14 @@ impl Default for DnsSettings {
             nameserver: vec![
                 "https://dns.google/dns-query".into(),
                 "https://1.1.1.1/dns-query".into(),
+                "77.88.8.8".into(),
             ],
-            default_nameserver: vec!["8.8.8.8".into(), "1.1.1.1".into()],
-            proxy_server_nameserver: vec!["https://1.1.1.1/dns-query".into()],
+            default_nameserver: vec!["77.88.8.8".into(), "8.8.8.8".into(), "1.1.1.1".into()],
+            proxy_server_nameserver: vec![
+                "77.88.8.8".into(),
+                "https://dns.google/dns-query".into(),
+                "https://1.1.1.1/dns-query".into(),
+            ],
         }
     }
 }
@@ -191,26 +206,105 @@ pub enum AppMode {
     FullTunnelVpn,
 }
 
-/// The free bypass for YouTube and Discord (see `zapret`).
+/// Which DPI packet-desync backend to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZapretEngine {
+    /// Windows: kernel `winws2.exe` (WinDivert); Android / TV / macOS / Linux: built-in `zapret2-rs`.
+    #[default]
+    Auto,
+    /// Force Windows kernel `winws2.exe` (WinDivert, requires admin rights).
+    #[serde(rename = "windivert")]
+    WinDivert,
+    /// Force built-in cross-platform `zapret2-rs` in-process SOCKS5 engine (zero admin / zero root).
+    Userspace,
+    /// Force bundled `byedpi` (`libbyedpi.so` on Android, `byedpi` on macOS) local SOCKS5 engine.
+    #[serde(rename = "byedpi")]
+    ByeDpi,
+}
+
+/// The free bypass for YouTube and Discord (see `zapret` and `zapret2_proxy`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ZapretSettings {
     pub enabled: bool,
-    /// The strategy file's name without `.bat`, as in the release: "general", "general (ALT2)".
+    /// The strategy preset name: `"z2-ultimate"`, `"z2-circular"`, etc.
     pub strategy: String,
     /// The user's own sites, cleaned: "example.com".
     pub domains: Vec<String>,
     /// Also games: TCP and UDP ports 1024-65535 for the addresses in the release's IP list.
     pub game_filter: bool,
+    /// Backend selector: `auto` (WinDivert on Windows, `zapret2-rs` elsewhere), `windivert`, or `userspace`.
+    pub engine: ZapretEngine,
 }
 
 impl Default for ZapretSettings {
     fn default() -> Self {
-        // sites that often do not open in Russia, as in ByeByeDPI's own list; the user edits them
+        // sites that often do not open in Russia; the user edits them
         let domains = ["facebook.com", "instagram.com", "t.me", "telegram.org", "whatsapp.com", "whatsapp.net"].map(String::from).to_vec();
         // chosen on a fresh install like the bridge; it runs once installed and the free mode is switched on
         // no strategy yet: the first start picks one by trying them (`Manager::set_zapret`)
-        Self { enabled: true, strategy: String::new(), domains, game_filter: false }
+        Self { enabled: true, strategy: String::new(), domains, game_filter: false, engine: ZapretEngine::Auto }
+    }
+}
+
+/// Explicit per-domain route preference used by Smart Hybrid / Combined mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutePreference {
+    #[default]
+    Auto,
+    /// Send directly via Zapret2 (`DIRECT` on WinDivert, `DPI` SOCKS5 on `zapret2-rs`).
+    Zapret,
+    /// Force through the active VPN proxy group (`@proxy`).
+    Vpn,
+    /// Send directly bypassing both VPN and DPI proxy.
+    Direct,
+}
+
+/// One domain-level routing override in Smart Hybrid mode.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DomainRoute {
+    pub domain: String,
+    pub route: RoutePreference,
+}
+
+/// Smart Hybrid VPN routing policy: combines Zapret2 (fast direct DPI bypass) with VPN split-tunneling.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SmartSettings {
+    /// Combined mode: keep Zapret2 running alongside `SmartHybridVPN` instead of pausing it, so
+    /// DPI-bypassable services (YouTube, Discord) stay at full ISP speed while IP/geo-blocked sites use VPN.
+    pub combine_zapret: bool,
+    /// Offload YouTube (`youtube.com`, `googlevideo.com`, `ytimg.com`, ...) to Zapret2 in combined mode.
+    pub zapret_youtube: bool,
+    /// Offload Discord (+ voice/media) to Zapret2 in combined mode.
+    pub zapret_discord: bool,
+    /// Offload custom `zapret.domains` to Zapret2 in combined mode (off by default so IP-blocked sites stay on VPN).
+    pub zapret_user_domains: bool,
+    /// Route Russian domains (`.ru`, `.su`, `.рф`, banks, local services) directly before `MATCH` in Smart mode.
+    pub direct_ru: bool,
+    /// Keep major online game executables direct in Smart mode to preserve native ping.
+    pub direct_games: bool,
+    /// Force AI services (`ChatGPT`, `Claude`, `Gemini`, `Cursor`, ...) through the VPN group in Smart mode
+    /// even when the subscription uses a whitelist ending in `MATCH,DIRECT`.
+    pub route_ai_via_vpn: bool,
+    /// Per-domain overrides (manual or learned by `smart_benchmark`).
+    pub domain_routes: Vec<DomainRoute>,
+}
+
+impl Default for SmartSettings {
+    fn default() -> Self {
+        Self {
+            combine_zapret: true,
+            zapret_youtube: true,
+            zapret_discord: true,
+            zapret_user_domains: false,
+            direct_ru: true,
+            direct_games: true,
+            route_ai_via_vpn: true,
+            domain_routes: Vec::new(),
+        }
     }
 }
 
@@ -238,6 +332,17 @@ impl Default for TgSettings {
     }
 }
 
+/// Which free transport engine runs inside `AppMode::FreeAntiDpi`.
+/// Mutually exclusive: `Zapret` runs DPI bypass + Telegram + filters without WARP;
+/// `Warp` runs built-in Cloudflare WARP (blocked sites -> WARP, `.ru` -> DIRECT) without Zapret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FreeEngine {
+    #[default]
+    Zapret,
+    Warp,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -257,6 +362,9 @@ pub struct Settings {
     /// install; on in a settings file from before it, so those installs keep running what they ran.
     #[serde(default = "on")]
     pub free_on: bool,
+    /// Selected engine inside `FreeAntiDPI`: mutually exclusive `zapret` (unlimited) or `warp` (daily quota + throttle).
+    #[serde(default)]
+    pub free_engine: FreeEngine,
     pub auto_connect: bool,
     pub auto_start_core: bool,
     pub unified_delay: bool,
@@ -271,6 +379,12 @@ pub struct Settings {
     pub active_profile: Option<String>,
     pub lang: String,
     pub theme: String,
+    /// Enable seasonal/holiday theme decorations (New Year, Halloween, etc.).
+    #[serde(default = "on")]
+    pub holiday_themes: bool,
+    /// Disable intensive WebGL, snowfall, and spring UI animations (`true` disables animations).
+    #[serde(default)]
+    pub reduce_motion: bool,
     pub close_to_tray: bool,
     /// The main window in its compact size (a phone-like column) rather than its full one.
     pub window_compact: bool,
@@ -284,6 +398,7 @@ pub struct Settings {
     /// Keep local statistics about connections, failures and resource use. They never leave this PC.
     pub metrics: bool,
     pub app_mode: AppMode,
+    pub smart: SmartSettings,
     pub tg: TgSettings,
     pub zapret: ZapretSettings,
     /// Refuse connections to ad and tracker domains (the `category-ads-all` site list), wherever traffic
@@ -337,6 +452,7 @@ impl Default for Settings {
             method: Method::SystemProxy,
             connected: false,
             free_on: false,
+            free_engine: FreeEngine::Zapret,
             auto_connect: false,
             auto_start_core: true,
             unified_delay: true,
@@ -351,6 +467,8 @@ impl Default for Settings {
             active_profile: None,
             lang: "auto".into(),
             theme: "dark".into(),
+            holiday_themes: true,
+            reduce_motion: false,
             close_to_tray: true,
             window_compact: false,
             ip_check: true,
@@ -360,6 +478,7 @@ impl Default for Settings {
             hwid: true,
             metrics: true,
             app_mode: AppMode::default(),
+            smart: SmartSettings::default(),
             tg: TgSettings::default(),
             zapret: ZapretSettings::default(),
             adblock: false,
@@ -439,6 +558,7 @@ mod tests {
         assert_eq!((s.app_mode, s.tg.port), (AppMode::SmartHybridVpn, 1443));
         // a settings file from before the free mode's main switch keeps running what it ran
         assert!(s.free_on);
+        assert!(s.holiday_themes);
         assert!(!Settings::default().free_on, "a fresh install starts nothing before the first press");
         let s: Settings = serde_json::from_str(r#"{"app_mode": "FreeAntiDPI"}"#).unwrap();
         assert_eq!(s.app_mode, AppMode::FreeAntiDpi);

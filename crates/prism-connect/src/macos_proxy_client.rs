@@ -7,7 +7,20 @@ pub enum State { Idle, Active(u16), TunPrepared, TunActive, Uncertain, Stopped }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Response { status: String, #[serde(default)] device: Option<String> }
+struct Response {
+    status: String,
+    #[serde(default)]
+    device: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+}
+
+fn with_detail(base: &str, detail: Option<String>) -> String {
+    match detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) => format!("{base} ({d})"),
+        None => base.to_string(),
+    }
+}
 
 pub struct Client<R, W> { input: R, output: W, state: State, healthy: bool, tun_attempted: bool }
 
@@ -43,10 +56,11 @@ impl<R: BufRead, W: Write> Client<R, W> {
         // A broken channel can occur after the guard has already changed the
         // system; never treat a missing acknowledgement as a clean failure.
         self.state = State::Uncertain;
-        match self.exchange(serde_json::json!({"command":"enable", "port":port, "bypass":bypass}))?.status.as_str() {
+        let response = self.exchange(serde_json::json!({"command":"enable", "port":port, "bypass":bypass}))?;
+        match response.status.as_str() {
             "active" => { self.state = State::Active(port); Ok(()) }
-            "enable_failed" => { self.state = State::Idle; Err("proxy activation failed and was restored".into()) }
-            "recovery_required" => Err("proxy activation needs recovery".into()),
+            "enable_failed" => { self.state = State::Idle; Err(with_detail("proxy activation failed and was restored", response.detail)) }
+            "recovery_required" => Err(with_detail("proxy activation needs recovery", response.detail)),
             _ => { self.healthy = false; Err("unexpected guard response; channel is no longer synchronized".into()) }
         }
     }
@@ -93,9 +107,10 @@ impl<R: BufRead, W: Write> Client<R, W> {
         if self.state == State::Stopped { return Err("proxy guard is stopped".into()); }
         if self.tun_attempted { return Err("stop the TUN supervisor and close its session first".into()); }
         self.state = State::Uncertain;
-        match self.exchange(serde_json::json!({"command":"restore"}))?.status.as_str() {
+        let response = self.exchange(serde_json::json!({"command":"restore"}))?;
+        match response.status.as_str() {
             "restored" | "idle" => { self.state = State::Idle; Ok(()) }
-            "recovery_required" => Err("proxy recovery remains unresolved".into()),
+            "recovery_required" => Err(with_detail("proxy recovery remains unresolved", response.detail)),
             _ => { self.healthy = false; Err("unexpected guard response; channel is no longer synchronized".into()) }
         }
     }
@@ -103,9 +118,10 @@ impl<R: BufRead, W: Write> Client<R, W> {
     pub fn shutdown(&mut self) -> Result<(), String> {
         if self.state == State::Stopped { return Ok(()); }
         self.state = State::Uncertain;
-        match self.exchange(serde_json::json!({"command":"shutdown"}))?.status.as_str() {
+        let response = self.exchange(serde_json::json!({"command":"shutdown"}))?;
+        match response.status.as_str() {
             "stopped" => { self.state = State::Stopped; Ok(()) }
-            "recovery_required" => Err("proxy guard did not shut down safely".into()),
+            "recovery_required" => Err(with_detail("proxy guard did not shut down safely", response.detail)),
             _ => { self.healthy = false; Err("unexpected guard response; channel is no longer synchronized".into()) }
         }
     }
@@ -157,6 +173,22 @@ mod tests {
         assert_eq!(client.state(), State::Uncertain);
         client.restore().unwrap();
         assert_eq!(client.state(), State::Idle);
+    }
+
+    #[test]
+    fn propagates_detail_message_from_enable_failed_and_recovery_required() {
+        let input = Cursor::new(b"{\"status\":\"enable_failed\",\"detail\":\"recovery service is disabled\"}\n".to_vec());
+        let mut client = Client::new(input, Vec::new());
+        let err = client.enable(7890, "").unwrap_err();
+        assert!(err.contains("recovery service is disabled"), "got: {err}");
+        assert_eq!(client.state(), State::Idle);
+
+        let input = Cursor::new(b"{\"status\":\"recovery_required\",\"detail\":\"SCPreferencesCommitChanges failed\"}\n{\"status\":\"recovery_required\",\"detail\":\"configd timeout\"}\n".to_vec());
+        let mut client = Client::new(input, Vec::new());
+        let err = client.enable(7890, "").unwrap_err();
+        assert!(err.contains("SCPreferencesCommitChanges failed"), "got: {err}");
+        let err = client.restore().unwrap_err();
+        assert!(err.contains("configd timeout"), "got: {err}");
     }
 
     #[test]

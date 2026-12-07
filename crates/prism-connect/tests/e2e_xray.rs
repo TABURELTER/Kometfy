@@ -234,11 +234,11 @@ fn generated_configs_are_accepted_by_xray() {
         ("all, no dpi", XrayMode::All, None, core_tuple),
         ("all + dpi (fragment mask)", XrayMode::All, Some(dpi.clone()), core_tuple),
         ("all + dpi (legacy outbound)", XrayMode::All, Some(dpi.clone()), Some([25, 12, 8])),
-        ("auto + dpi", XrayMode::Auto, Some(dpi.clone()), core_tuple),
+        ("auto + dpi", XrayMode::Auto, Some(dpi), core_tuple),
     ];
     for (label, mode, dpi, core) in cases {
         let mut root: serde_yaml::Mapping = serde_yaml::from_str(&profile.yaml).unwrap();
-        let run = XrayRun { mode, dpi, core, port: 41999, secret: "pw".into(), log_level: "warning".into(), exe_name: "xray.exe".into(), refused: Default::default() };
+        let run = XrayRun { mode, dpi, core, port: 41999, secret: "pw".into(), log_level: "warning".into(), exe_name: "xray.exe".into(), refused: Default::default(), linux_mark: None };
         let plan = xray_conf::plan(&mut root, &run);
         assert!(plan.skipped.is_empty(), "{label}: refused {:?}", plan.skipped);
         if mode == XrayMode::All {

@@ -35,7 +35,22 @@ pub fn read() -> Snapshot {
 /// True when the registry currently points at `server`.
 pub fn is_active_for(server: &str) -> bool {
     let s = read();
-    s.enable == Some(1) && s.server.as_deref() == Some(server)
+    if s.enable != Some(1) {
+        return false;
+    }
+    let Some(raw) = s.server.as_deref() else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed == server {
+        return true;
+    }
+    trimmed.split(';').any(|part| {
+        part.split_once('=')
+            .map(|(_, v)| v.trim())
+            .unwrap_or(part.trim())
+            == server
+    })
 }
 
 fn notify() {
@@ -77,10 +92,12 @@ fn ignore_missing(r: std::io::Result<()>) -> std::io::Result<()> {
 
 fn apply(snap: &Snapshot) -> Result<()> {
     let key = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(KEY, KEY_READ | KEY_WRITE)?;
-    set_dword(&key, "ProxyEnable", snap.enable)?;
+    // Clear/update AutoConfigURL before ProxyEnable: on Windows, disabling PAC can otherwise
+    // interfere with manual WinINET proxy activation (matches Clash Verge Rev sysopt ordering).
+    set_str(&key, "AutoConfigURL", &snap.pac)?;
     set_str(&key, "ProxyServer", &snap.server)?;
     set_str(&key, "ProxyOverride", &snap.bypass)?;
-    set_str(&key, "AutoConfigURL", &snap.pac)?;
+    set_dword(&key, "ProxyEnable", snap.enable)?;
     notify();
     Ok(())
 }
@@ -109,13 +126,18 @@ pub fn enable(server: &str, bypass: &str, backup: &Path) -> Result<()> {
 pub fn disable(backup: &Path, ours: &str) -> Result<()> {
     #[cfg(debug_assertions)]
     if std::env::var_os("PRISM_UI_PREVIEW_DIR").is_some() { return Ok(()); }
-    if let Some(snap) = fs::read_to_string(backup)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Snapshot>(&t).ok())
-    {
-        apply(&snap)?;
+    if backup.exists() {
+        if let Some(snap) = fs::read_to_string(backup)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Snapshot>(&t).ok())
+        {
+            apply(&snap)?;
+            let _ = fs::remove_file(backup);
+            return Ok(());
+        }
+        // A corrupt/empty backup must not permanently trap the proxy ON; remove it and fall
+        // through to disabling our own proxy address if it is still active.
         let _ = fs::remove_file(backup);
-        return Ok(());
     }
     if is_active_for(ours) {
         let cur = read();

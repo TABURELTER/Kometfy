@@ -29,9 +29,12 @@ pub const KINDS: &[&str] = &[
     "PROCESS-PATH",
     "IP-CIDR",
     "IP-CIDR6",
+    "SRC-IP-CIDR",
+    "SRC-IP-CIDR6",
     "GEOIP",
     "GEOSITE",
     "DST-PORT",
+    "SRC-PORT",
     "NETWORK",
     "RULE-SET",
 ];
@@ -135,6 +138,12 @@ impl UserRule {
                 self.kind = if v6 { "IP-CIDR6" } else { "IP-CIDR" }.into();
                 self.value = format!("{addr}/{prefix}");
             }
+            "SRC-IP-CIDR" | "SRC-IP-CIDR6" => {
+                let (addr, prefix, v6) = parse_cidr(&self.value)
+                    .ok_or_else(|| bad(&self.value, "enter a device IP address or range such as 192.168.1.50/32"))?;
+                self.kind = if v6 { "SRC-IP-CIDR6" } else { "SRC-IP-CIDR" }.into();
+                self.value = format!("{addr}/{prefix}");
+            }
             "GEOIP" => {
                 let v = self.value.to_uppercase();
                 let ok = (v.len() == 2 && v.chars().all(|c| c.is_ascii_alphabetic())) || v == "LAN" || v == "PRIVATE";
@@ -150,7 +159,7 @@ impl UserRule {
                 }
                 self.value = v;
             }
-            "DST-PORT" => {
+            "DST-PORT" | "SRC-PORT" => {
                 if !valid_ports(&self.value) {
                     return Err(bad(&self.value, "enter a port (443), a range (1000-2000) or several joined with /"));
                 }
@@ -162,10 +171,8 @@ impl UserRule {
                 }
                 self.value = v;
             }
-            "RULE-SET" => {
-                if !self.value.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) {
-                    return Err(bad(&self.value, "enter the name of a rule set from the profile"));
-                }
+            "RULE-SET" if !self.value.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) => {
+                return Err(bad(&self.value, "enter the name of a rule set from the profile"));
             }
             _ => {}
         }

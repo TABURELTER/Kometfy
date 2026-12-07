@@ -46,7 +46,7 @@ fn clean_stale_temps(path: &Path) {
         let Ok(file) = OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW).open(&candidate) else { continue };
         let Ok(meta) = file.metadata() else { continue };
         if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.permissions().mode() & 0o777 != 0o600
-            || !meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age >= std::time::Duration::from_secs(24 * 60 * 60)) { continue; }
+            || meta.modified().ok().and_then(|t| t.elapsed().ok()).is_none_or(|age| age < std::time::Duration::from_secs(24 * 60 * 60)) { continue; }
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 { continue; }
         if fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file() && m.dev() == meta.dev() && m.ino() == meta.ino()) {
             let _ = fs::remove_file(&candidate);
@@ -173,7 +173,14 @@ pub fn enable(server: &str, bypass: &str, backup_path: &Path) -> Result<()> {
     }
     transaction.commit().map_err(message)?;
     transaction.apply_live().map_err(message)?;
-    if !is_active_for(server) { return Err(Error::msg("the system proxy did not become active; restore the backup")); }
+    // SCPreferencesApplyChanges notifies configd asynchronously; wait briefly for SCDynamicStore to reflect it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+    while !is_active_for(server) {
+        if std::time::Instant::now() >= deadline {
+            return Err(Error::msg("the system proxy did not become active; restore the backup"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     Ok(())
 }
 
@@ -193,18 +200,53 @@ fn verify_no_owned_proxy(ours: &str) -> Result<()> {
             Some(ref config) if transform::points_to_proxy(config, ours).map_err(message)? => {
                 return Err(Error::msg("proxy recovery required: backup missing and a network service points at PrismRoute"));
             }
-            Some(_) => (),
-            None if !service.proxy_protocol_exists => (),
-            None => return Err(Error::msg("cannot verify a network service without a proxy backup")),
+            // None means SCNetworkProtocolGetConfiguration returned NULL (no proxy configured on this service).
+            Some(_) | None => (),
         }
     }
     Ok(())
 }
 
+fn wait_no_owned_proxy(ours: &str) -> Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+    loop {
+        match verify_no_owned_proxy(ours) {
+            Ok(()) => return Ok(()),
+            Err(e) if std::time::Instant::now() >= deadline => return Err(e),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+}
+
+/// Clear any stale HTTP/HTTPS proxy pointing specifically at `ours` when no backup file exists.
+fn clear_stale_owned_proxy(ours: &str) -> Result<()> {
+    let services = sysproxy_macos_read::all_service_snapshots().map_err(message)?;
+    let transaction = Transaction::open_authorized().map_err(message)?;
+    let mut staged = false;
+    for service in services {
+        let Some(ref config) = service.configuration else { continue };
+        let Some(cleaned) = transform::clear_owned(config, ours).map_err(message)? else { continue };
+        let path = service_path(&service.service_id)?;
+        if transaction.stage_if_unchanged(&path, Some(config), Some(&cleaned)).map_err(message)? {
+            staged = true;
+        }
+    }
+    if staged {
+        transaction.commit().map_err(message)?;
+    }
+    transaction.apply_live().map_err(message)?;
+    wait_no_owned_proxy(ours)
+}
+
 pub fn disable(backup_path: &Path, ours: &str) -> Result<()> {
     match fs::symlink_metadata(backup_path) {
         Ok(_) => (),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return verify_no_owned_proxy(ours),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return match verify_no_owned_proxy(ours) {
+                Ok(()) => Ok(()),
+                Err(_) => clear_stale_owned_proxy(ours),
+            };
+        }
         Err(e) => return Err(e.into()),
     }
     let backup = load(backup_path)?;
@@ -240,13 +282,13 @@ pub fn disable(backup_path: &Path, ours: &str) -> Result<()> {
     }
     // A successful apply only means the request was accepted. Do not discard the
     // recovery data until both the effective proxy and every persistent service
-    // have stopped pointing at our listener. A delayed or failed propagation is
-    // recoverable on the next attempt with the backup still intact.
-    verify_no_owned_proxy(&backup.server)?;
+    // have stopped pointing at our listener. Wait briefly for configd propagation.
+    wait_no_owned_proxy(&backup.server)?;
     fs::remove_file(backup_path)?;
     if let Some(parent) = backup_path.parent() { fs::File::open(parent)?.sync_all()?; }
     Ok(())
 }
+#[allow(dead_code)]
 pub fn recover(backup: &Path, ours: &str) {
     if backup.exists() {
         if let Err(e) = disable(backup, ours) { tracing::error!("could not restore network proxy: {e}"); }

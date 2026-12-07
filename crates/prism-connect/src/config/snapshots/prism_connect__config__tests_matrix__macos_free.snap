@@ -1,0 +1,167 @@
+---
+source: crates/prism-connect/src/config/tests_matrix.rs
+expression: normalize_for_snapshot(snap_yaml)
+---
+proxies:
+- name: DPI
+  type: socks5
+  server: 127.0.0.1
+  port: 10880
+  udp: true
+proxy-groups: []
+rules:
+- PROCESS-NAME,bf6.exe,DIRECT
+- PROCESS-NAME,bf2042.exe,DIRECT
+- PROCESS-NAME,bf1.exe,DIRECT
+- PROCESS-NAME,bfv.exe,DIRECT
+- PROCESS-NAME,FC25.exe,DIRECT
+- PROCESS-NAME,FC26.exe,DIRECT
+- PROCESS-NAME,r5apex.exe,DIRECT
+- PROCESS-NAME,r5apex_dx12.exe,DIRECT
+- PROCESS-NAME,cs2.exe,DIRECT
+- PROCESS-NAME,dota2.exe,DIRECT
+- PROCESS-NAME,VALORANT-Win64-Shipping.exe,DIRECT
+- PROCESS-NAME,FortniteClient-Win64-Shipping.exe,DIRECT
+- PROCESS-NAME,TslGame.exe,DIRECT
+- PROCESS-NAME,RainbowSix.exe,DIRECT
+- PROCESS-NAME,cod.exe,DIRECT
+- PROCESS-NAME,GTA5.exe,DIRECT
+- PROCESS-NAME,GTA5_Enhanced.exe,DIRECT
+- PROCESS-NAME,EscapeFromTarkov.exe,DIRECT
+- PROCESS-NAME,RustClient.exe,DIRECT
+- PROCESS-NAME,Overwatch.exe,DIRECT
+- PROCESS-NAME,destiny2.exe,DIRECT
+- PROCESS-NAME,Warframe.x64.exe,DIRECT
+- PROCESS-NAME,DeadByDaylight-Win64-Shipping.exe,DIRECT
+- RULE-SET,kometfy-ads-all,REJECT
+- IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+- IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+- IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+- IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+- IP-CIDR,169.254.0.0/16,DIRECT,no-resolve
+- IP-CIDR,224.0.0.0/4,DIRECT,no-resolve
+- IP-CIDR6,fc00::/7,DIRECT,no-resolve
+- IP-CIDR6,fe80::/10,DIRECT,no-resolve
+- AND,((NETWORK,UDP),(DOMAIN-SUFFIX,googlevideo.com)),DPI
+- AND,((NETWORK,UDP),(DST-PORT,443)),DIRECT
+- RULE-SET,kometfy-youtube,DPI
+- RULE-SET,kometfy-discord,DPI
+- DOMAIN-SUFFIX,youtube.com,DPI
+- DOMAIN-SUFFIX,discord.com,DPI
+- MATCH,DIRECT
+rule-providers:
+  kometfy-ads-all:
+    type: http
+    behavior: domain
+    format: mrs
+    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ads-all.mrs
+    path: ./ruleset/kometfy-ads-all.mrs
+    interval: 86400
+  kometfy-youtube:
+    type: http
+    behavior: domain
+    format: mrs
+    url: https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite/release/mihomo/youtube.mrs
+    path: ./ruleset/kometfy-youtube.mrs
+    interval: 86400
+  kometfy-discord:
+    type: http
+    behavior: domain
+    format: mrs
+    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/discord.mrs
+    path: ./ruleset/kometfy-discord.mrs
+    interval: 86400
+mixed-port: 17897
+allow-lan: false
+mode: rule
+log-level: info
+ipv6: false
+external-controller: 127.0.0.1:19097
+secret: snapshot-test-secret
+unified-delay: true
+tcp-concurrent: true
+keep-alive-idle: 15
+keep-alive-interval: 15
+find-process-mode: always
+geo-auto-update: false
+profile:
+  store-selected: true
+  store-fake-ip: true
+tun:
+  enable: true
+  stack: mixed
+  device: utun1024
+  auto-route: true
+  auto-detect-interface: false
+  strict-route: false
+  endpoint-independent-nat: true
+  mtu: 1500
+  dns-hijack:
+  - any:53
+  - tcp://any:53
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+  - '*.lan'
+  - +.lan
+  - '*.local'
+  - +.local
+  - '*.localdomain'
+  - +.home.arpa
+  - +.msftconnecttest.com
+  - +.msftncsi.com
+  - connectivitycheck.gstatic.com
+  - detectportal.firefox.com
+  - captive.apple.com
+  - time.*.com
+  - time.*.gov
+  - time.*.apple.com
+  - ntp.*.com
+  - +.pool.ntp.org
+  - stun.*.*
+  - stun.*.*.*
+  - +.stun.*.*
+  - +.stun.*.*.*
+  - +.turn.*.*
+  - +.xboxlive.com
+  - xbox.*.*.microsoft.com
+  - +.stun.playstation.net
+  - '*.n.n.srv.nintendo.net'
+  - localhost.ptlogin2.qq.com
+  - WORKGROUP
+  default-nameserver:
+  - 77.88.8.8
+  - 8.8.8.8
+  - 1.1.1.1
+  nameserver:
+  - https://dns.google/dns-query
+  - https://1.1.1.1/dns-query
+  - 77.88.8.8
+  proxy-server-nameserver:
+  - 77.88.8.8
+  - https://dns.google/dns-query
+  - https://1.1.1.1/dns-query
+sniffer:
+  enable: true
+  force-dns-mapping: true
+  parse-pure-ip: true
+  sniff:
+    HTTP:
+      ports:
+      - 80
+      - 8080-8880
+      override-destination: true
+    TLS:
+      ports:
+      - 443
+      - 8443
+    QUIC:
+      ports:
+      - 443
+      - 8443
+  skip-domain:
+  - +.push.apple.com
+interface-name: en0

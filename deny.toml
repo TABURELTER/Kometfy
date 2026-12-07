@@ -1,0 +1,16 @@
+# cargo deny (the security workflow): advisories and crate sources. Every exception says why it is safe here.
+[advisories]
+ignore = [
+    # rsa, Marvin attack: a timing side channel on operations with the PRIVATE key (decryption, signing). The core
+    # only encrypts with a public key (happ.rs, Happ's encrypted links); there is no private key to recover.
+    # No 0.9 fix exists; drop this line once the core moves to rsa 0.10.
+    { id = "RUSTSEC-2023-0071", reason = "public-key encryption only; no private-key operation to time" },
+    # chrono is marked unmaintained; it has no known vulnerability and no drop-in successor yet.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained notice, no vulnerability; replacement tracked" },
+    # unsafe-libyaml (under serde_yaml, which reads Clash subscriptions) is marked unmaintained; no known vulnerability.
+    { id = "RUSTSEC-2024-0449", reason = "unmaintained notice, no vulnerability; serde_yaml replacement tracked" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

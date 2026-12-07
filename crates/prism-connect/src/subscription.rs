@@ -317,6 +317,32 @@ fn normalize_depth(body: &str, depth: u8) -> Result<Normalized> {
         return from_proxies(vec![m], Source::WireGuard, vec![]);
     }
 
+    // Direct import of `warpscout-account.json` or `usque` JSON credentials!
+    if text.starts_with('{') {
+        if let Some(acc) = crate::warp::account::parse_external_account_json(text) {
+            let mode = if acc.private_key.is_empty() && acc.masque.is_some() {
+                crate::warp::WarpProfileMode::Masque
+            } else {
+                crate::warp::WarpProfileMode::Awg
+            };
+            let yaml = crate::warp::build_mihomo_yaml(
+                mode,
+                &acc,
+                None,
+                &[],
+                &[],
+                &crate::warp::AwgPreset::default_awg(),
+                false,
+            )?;
+            return Ok(Normalized {
+                nodes: 1,
+                yaml,
+                source: Source::WireGuard,
+                warnings: vec![],
+            });
+        }
+    }
+
     if let Ok(Value::Mapping(root)) = serde_yaml::from_str::<Value>(text) {
         if root.contains_key("proxies") || root.contains_key("proxy-providers") {
             let nodes = count_proxies(&root);

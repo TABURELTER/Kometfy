@@ -13,6 +13,7 @@ pub(crate) fn valid_outbound_interface(name: &str) -> bool {
 }
 
 #[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(feature = "macos-native-bridge"), allow(dead_code))]
 fn parse_default_interface(output: &str) -> std::io::Result<String> {
     let mut selected: Option<&str> = None;
     for line in output.lines() {
@@ -88,6 +89,7 @@ fn dns_uses_gateway_in_routes(dns: &[std::net::Ipv4Addr], routes: &str) -> std::
 /// The default gateway can change while the interface name remains the same,
 /// for example when DHCP renews or a Mac joins another Wi-Fi network.
 #[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(feature = "macos-native-bridge"), allow(dead_code))]
 fn parse_default_gateway(output: &str) -> std::io::Result<std::net::Ipv4Addr> {
     let mut selected = None;
     for line in output.lines() {
@@ -114,6 +116,7 @@ fn parse_default_gateway(output: &str) -> std::io::Result<std::net::Ipv4Addr> {
 /// The settings whose change can invalidate a running IPv4-only TUN session.
 /// Addresses are only used for equality checks and are never logged.
 #[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(feature = "macos-native-bridge"), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct TunNetworkSnapshot {
     dns: Vec<std::net::Ipv4Addr>,
@@ -121,6 +124,7 @@ pub(crate) struct TunNetworkSnapshot {
 }
 
 #[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(feature = "macos-native-bridge"), allow(dead_code))]
 fn network_snapshot_from(mut dns: Vec<std::net::Ipv4Addr>, routes: &str) -> std::io::Result<TunNetworkSnapshot> {
     dns.sort_unstable();
     dns.dedup();
@@ -131,6 +135,7 @@ fn network_snapshot_from(mut dns: Vec<std::net::Ipv4Addr>, routes: &str) -> std:
 }
 
 #[cfg(target_os = "macos")]
+#[cfg_attr(not(feature = "macos-native-bridge"), allow(dead_code))]
 pub(crate) fn tun_network_snapshot() -> std::io::Result<TunNetworkSnapshot> {
     require_no_ipv6().map_err(|_| std::io::Error::other("IPv6 is active; IPv4-only TUN cannot be enabled safely"))?;
     let dns = system_ipv4_dns().map_err(|_| std::io::Error::other("System DNS includes an unsupported or unavailable resolver"))?;
@@ -146,6 +151,7 @@ pub(crate) fn dns_uses_active_gateway(dns: &[std::net::Ipv4Addr]) -> std::io::Re
 /// Resolve the system's unscoped IPv4 default route before and during TUN.
 /// Reading the routing table is non-mutating; gateway addresses are not logged.
 #[cfg(target_os = "macos")]
+#[cfg_attr(not(feature = "macos-native-bridge"), allow(dead_code))]
 pub(crate) fn default_outbound_interface() -> std::io::Result<String> {
     let name = parse_default_interface(&ipv4_route_table()?)?;
     let c_name = std::ffi::CString::new(name.as_str()).map_err(std::io::Error::other)?;
@@ -266,7 +272,7 @@ pub(crate) fn receive_descriptor_single_threaded(socket: std::os::fd::BorrowedFd
             if len < base || available < base { invalid = true; break; }
             if len > available { invalid = true; }
             let bytes = len.min(available) - base;
-            if bytes % mem::size_of::<libc::c_int>() != 0 { invalid = true; }
+            if !bytes.is_multiple_of(mem::size_of::<libc::c_int>()) { invalid = true; }
             if (*header).cmsg_level != libc::SOL_SOCKET || (*header).cmsg_type != libc::SCM_RIGHTS {
                 invalid = true;
             } else {

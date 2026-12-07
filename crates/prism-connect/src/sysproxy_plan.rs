@@ -111,7 +111,7 @@ mod tests {
         let mut active = plan.apply_to(&original);
         active.insert("Unrelated".into(), json!("changed"));
         let Restore::Apply(restored) = plan.restore(&active) else { panic!("expected restore") };
-        let mut expected = original.clone();
+        let mut expected = original;
         expected.insert("Unrelated".into(), json!("changed"));
         assert_eq!(restored, expected);
         assert_eq!(plan.restore(&restored), Restore::AlreadyRestored);

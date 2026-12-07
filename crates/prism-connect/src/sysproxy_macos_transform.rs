@@ -81,6 +81,37 @@ pub fn points_to_proxy(bytes: &[u8], ours: &str) -> Result<bool, &'static str> {
     Ok(found)
 }
 
+/// Disable only HTTP/HTTPS protocols that currently point at `ours` (used when recovering a stale
+/// loopback proxy whose backup file was lost). Preserves all unrelated keys and other apps' proxies.
+pub fn clear_owned(bytes: &[u8], ours: &str) -> Result<Option<Vec<u8>>, &'static str> {
+    endpoint(ours)?;
+    let mut d = dictionary(bytes)?;
+    let mut changed = false;
+    for prefix in ["HTTP", "HTTPS"] {
+        let enabled = match d.get(&format!("{prefix}Enable")) {
+            None => false,
+            Some(Value::Integer(v)) if v.as_unsigned() == Some(0) => false,
+            Some(Value::Integer(v)) if v.as_unsigned() == Some(1) => true,
+            Some(Value::Boolean(v)) => *v,
+            _ => continue,
+        };
+        if !enabled { continue; }
+        let host = match d.get(&format!("{prefix}Proxy")) {
+            Some(Value::String(v)) => Some(v.as_str()),
+            _ => None,
+        };
+        let port = match d.get(&format!("{prefix}Port")) {
+            Some(Value::Integer(v)) => v.as_unsigned().and_then(|v| u16::try_from(v).ok()),
+            _ => None,
+        };
+        if points_to_values(enabled, host, port, ours).unwrap_or(false) {
+            d.insert(format!("{prefix}Enable"), Value::Integer(0.into()));
+            changed = true;
+        }
+    }
+    if changed { Ok(Some(encode(d)?)) } else { Ok(None) }
+}
+
 pub fn applied(before: &[u8], address: &str, bypass: &str) -> Result<Vec<u8>, &'static str> {
     let (host, port) = endpoint(address)?;
     let mut exceptions = Vec::new();
@@ -229,6 +260,27 @@ mod tests {
         assert_eq!(partial.get("HTTPProxy"), Some(&Value::String("other".into())));
         assert_eq!(partial.get("HTTPSEnable"), old.get("HTTPSEnable"));
         assert_eq!(restore(&before, &before, &changed).unwrap(), Restoration::AlreadyRestored);
+    }
+
+    #[test]
+    fn clear_owned_disables_only_matching_loopback_proxy() {
+        let ours = "127.0.0.1:7890";
+        let mut d = Dictionary::new();
+        d.insert("Other".into(), Value::String("keep".into()));
+        d.insert("HTTPEnable".into(), Value::Integer(1.into()));
+        d.insert("HTTPProxy".into(), Value::String("127.0.0.1".into()));
+        d.insert("HTTPPort".into(), Value::Integer(7890.into()));
+        d.insert("HTTPSEnable".into(), Value::Integer(1.into()));
+        d.insert("HTTPSProxy".into(), Value::String("10.0.0.5".into()));
+        d.insert("HTTPSPort".into(), Value::Integer(8080.into()));
+        let cleaned = clear_owned(&encode(d).unwrap(), ours).unwrap().expect("must clear owned HTTP");
+        let parsed = dictionary(&cleaned).unwrap();
+        assert_eq!(parsed.get("HTTPEnable"), Some(&Value::Integer(0.into())));
+        assert_eq!(parsed.get("HTTPSEnable"), Some(&Value::Integer(1.into())));
+        assert_eq!(parsed.get("HTTPSProxy"), Some(&Value::String("10.0.0.5".into())));
+        assert_eq!(parsed.get("Other"), Some(&Value::String("keep".into())));
+        assert_eq!(points_to_proxy(&cleaned, ours), Ok(false));
+        assert!(clear_owned(&cleaned, ours).unwrap().is_none());
     }
 
     #[test]

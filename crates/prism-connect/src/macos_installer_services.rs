@@ -73,7 +73,7 @@ fn enabled(runner: &mut impl Runner, service: Service) -> Result<bool, &'static 
     let values: Vec<_> = lines.iter().filter_map(|line| line.strip_prefix(&prefix)).collect();
     if values.len() > 1 { return Err("ambiguous disabled service override"); }
     if values.is_empty() && response.stdout.contains(service.label()) { return Err("unrecognized disabled service override"); }
-    match values.first().copied() { None | Some("enabled") => Ok(true), Some("disabled") => Ok(false), _ => Err("unknown disabled service override") }
+    match values.first().copied() { None | Some("enabled") | Some("false") => Ok(true), Some("disabled") | Some("true") => Ok(false), _ => Err("unknown disabled service override") }
 }
 fn unquote(value: &str) -> &str {
     value.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(value)
@@ -93,7 +93,7 @@ fn matches_service(service: Service, text: &str) -> bool {
             && lines.get(index + 2).is_some_and(|a| unquote(a) == "--recover-only")
             && lines.get(index + 3) == Some(&"}"),
         Service::Bridge => {
-            if !lines.get(index + 1).is_some_and(|a| unquote(a) == service.program())
+            if lines.get(index + 1).is_none_or(|a| unquote(a) != service.program())
                 || lines.get(index + 2) != Some(&"}") { return false; }
             if unique("mach services = {") {
                 let Some(start) = lines.iter().position(|line| *line == "mach services = {") else { return false };
@@ -187,10 +187,9 @@ fn verify_existing_inner(runner: &mut impl Runner) -> Result<(), &'static str> {
 
 fn ensure_enabled_inner(runner: &mut impl Runner) -> Result<(), &'static str> {
     for service in [Service::Recovery, Service::Bridge] {
-        if !enabled(runner, service)? {
-            if !output(runner, Command::Enable(service))?.success || !enabled(runner, service)? {
-                return Err("installed service is disabled");
-            }
+        if !enabled(runner, service)?
+            && (!output(runner, Command::Enable(service))?.success || !enabled(runner, service)?) {
+            return Err("installed service is disabled");
         }
     }
     Ok(())
@@ -288,8 +287,8 @@ impl<'a, R: Runner> Controller<'a, R> {
     pub(crate) fn start_existing(&mut self) -> Result<(), &'static str> {
         for service in [Service::Recovery, Service::Bridge] {
             if !enabled(&mut self.runner, service)? { return Err("service is disabled"); }
-            if absent(&mut self.runner, service)? {
-                if !output(&mut self.runner, Command::Bootstrap(service))?.success { return Err("service restart failed"); }
+            if absent(&mut self.runner, service)? && !output(&mut self.runner, Command::Bootstrap(service))?.success {
+                return Err("service restart failed");
             }
             verify(&mut self.runner, service)?;
         }
@@ -461,6 +460,22 @@ mod tests {
         assert!(verify_existing_inner(&mut foreign).is_err());
         assert!(stop_existing_inner(&mut foreign).is_err());
         assert!(!foreign.calls.contains(&Command::Bootout(Service::Bridge)));
+    }
+
+    #[test]
+    fn disabled_overrides_accept_boolean_and_keyword_forms() {
+        struct OverrideRunner(&'static str);
+        impl Runner for OverrideRunner {
+            fn run(&mut self, command: Command) -> Result<Output, &'static str> {
+                assert_eq!(command, Command::Disabled);
+                Ok(Output { success: true, stdout: format!("disabled services = {{\n\"{}\" => {}\n}}", Service::Recovery.label(), self.0) })
+            }
+        }
+        assert_eq!(enabled(&mut OverrideRunner("enabled"), Service::Recovery), Ok(true));
+        assert_eq!(enabled(&mut OverrideRunner("false"), Service::Recovery), Ok(true));
+        assert_eq!(enabled(&mut OverrideRunner("disabled"), Service::Recovery), Ok(false));
+        assert_eq!(enabled(&mut OverrideRunner("true"), Service::Recovery), Ok(false));
+        assert!(enabled(&mut OverrideRunner("unexpected"), Service::Recovery).is_err());
     }
     #[cfg(target_os = "macos")]
     #[test]

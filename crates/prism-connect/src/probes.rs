@@ -177,9 +177,19 @@ pub async fn download(url: &str, proxy: Option<&str>, max: u64) -> Value {
 /// Protocols that run over UDP: a TCP try tells nothing about them.
 const UDP_ONLY: &[&str] = &["hysteria", "hysteria2", "tuic", "wireguard"];
 
+/// The real data a subscription test pulls through its fastest servers, not only a ping: `bytes` of `url` through
+/// each of the `servers` best by delay, one after another, through the test's own core.
+pub struct SubDownload {
+    pub url: String,
+    pub bytes: u64,
+    pub servers: usize,
+}
+
 /// Any VPN subscription: fetched without this device's ids, its servers (up to `max`) tried over TCP and, when a
-/// core is at hand, each through a core of its own (in `work`, gone after the test) for a real delay to `test_url`.
-pub async fn subscription(url: &str, max: usize, test_url: &str, core: Option<PathBuf>, work: PathBuf) -> Value {
+/// core is at hand, each through a core of its own (in `work`, gone after the test) for a real delay to `test_url`
+/// and, with `dl`, a download through the fastest of them. Nothing of it goes through the user's own connection:
+/// the fetch and the TCP tries go out directly, the delays and the downloads through the test's own core.
+pub async fn subscription(url: &str, max: usize, test_url: &str, core: Option<PathBuf>, work: PathBuf, dl: Option<SubDownload>) -> Value {
     let start = Instant::now();
     let fetched = match crate::subscription::fetch(url, None, None).await {
         Ok(f) => f,
@@ -208,26 +218,42 @@ pub async fn subscription(url: &str, max: usize, test_url: &str, core: Option<Pa
     };
     let tcp: Vec<Value> = stream::iter(proxies.clone().into_iter().map(tcp_try)).buffered(8).collect().await;
     let names: Vec<String> = proxies.iter().map(|p| field(p, "name")).collect();
-    let delays = match &core {
-        Some(bin) if !proxies.is_empty() => through_core(bin, &work, &proxies, &names, test_url).await,
+    let through = match &core {
+        Some(bin) if !proxies.is_empty() => through_core(bin, &work, &proxies, &names, test_url, dl.as_ref()).await,
         _ => None,
     };
     let servers: Vec<Value> = proxies
         .iter()
         .enumerate()
-        .map(|(i, p)| json!({ "name": names[i], "type": field(p, "type"), "tcp": tcp[i], "delay": delays.as_ref().map(|d| d[i]).unwrap_or(0) }))
+        .map(|(i, p)| {
+            let mut s = json!({ "name": names[i], "type": field(p, "type"), "tcp": tcp[i], "delay": through.as_ref().map(|(d, _)| d[i]).unwrap_or(0) });
+            if let Some(d) = through.as_ref().and_then(|(_, d)| d[i].clone()) {
+                s["download"] = d;
+            }
+            s
+        })
         .collect();
-    json!({ "fetched": true, "ms": ms, "title": fetched.title, "total": servers.len(), "core": delays.is_some(), "servers": servers })
+    let downloaded = servers.iter().filter(|s| s["download"]["ok"] == true).count();
+    json!({ "fetched": true, "ms": ms, "title": fetched.title, "total": servers.len(), "core": through.is_some(), "downloaded": downloaded, "servers": servers })
 }
 
 fn short(s: &str) -> String {
     s.chars().take(160).collect()
 }
 
-/// A core of its own with only these servers and a controller on a free local port: each server's delay to
-/// `test_url` (0 = no answer). The core and its folder go when the test ends.
-async fn through_core(bin: &Path, work: &Path, proxies: &[serde_yaml::Mapping], names: &[String], test_url: &str) -> Option<Vec<u64>> {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").ok()?.local_addr().ok()?.port();
+/// Two different free local ports, for the test core's controller and its proxy (both held while asking, so the
+/// system cannot hand out the same one twice).
+fn free_ports() -> Option<(u16, u16)> {
+    let a = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+    let b = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+    Some((a.local_addr().ok()?.port(), b.local_addr().ok()?.port()))
+}
+
+/// A core of its own with only these servers, a controller and a proxy on free local ports: each server's delay
+/// to `test_url` (0 = no answer) and, with `dl`, a download through each of the fastest (None for the others).
+/// The core and its folder go when the test ends.
+async fn through_core(bin: &Path, work: &Path, proxies: &[serde_yaml::Mapping], names: &[String], test_url: &str, dl: Option<&SubDownload>) -> Option<(Vec<u64>, Vec<Option<Value>>)> {
+    let (port, mixed) = free_ports()?;
     let secret = uuid::Uuid::new_v4().to_string();
     let mut root = serde_yaml::Mapping::new();
     let put = |r: &mut serde_yaml::Mapping, k: &str, v: serde_yaml::Value| {
@@ -239,6 +265,10 @@ async fn through_core(bin: &Path, work: &Path, proxies: &[serde_yaml::Mapping], 
     put(&mut root, "ipv6", false.into());
     put(&mut root, "geo-auto-update", false.into());
     put(&mut root, "mode", "global".into());
+    // the downloads go through here, to the one server GLOBAL points at; only this device can reach it
+    put(&mut root, "mixed-port", u64::from(mixed).into());
+    put(&mut root, "allow-lan", false.into());
+    put(&mut root, "bind-address", "127.0.0.1".into());
     put(&mut root, "proxies", serde_yaml::Value::Sequence(proxies.iter().cloned().map(serde_yaml::Value::Mapping).collect()));
     put(&mut root, "rules", serde_yaml::Value::Sequence(vec!["MATCH,DIRECT".into()]));
     std::fs::create_dir_all(work).ok()?;
@@ -276,7 +306,21 @@ async fn through_core(bin: &Path, work: &Path, proxies: &[serde_yaml::Mapping], 
                 v.and_then(|v| v["delay"].as_u64()).unwrap_or(0)
             }
         };
-        Some(stream::iter(names.iter().cloned().map(one)).buffered(6).collect().await)
+        let delays: Vec<u64> = stream::iter(names.iter().cloned().map(one)).buffered(6).collect().await;
+        let mut downloads = vec![None; names.len()];
+        if let Some(dl) = dl {
+            let mut best: Vec<usize> = (0..names.len()).filter(|&i| delays[i] > 0).collect();
+            best.sort_by_key(|&i| delays[i]);
+            let proxy = format!("http://127.0.0.1:{mixed}");
+            // one at a time: GLOBAL points at one server, and the speeds do not share the link
+            for i in best.into_iter().take(dl.servers) {
+                let chosen = http.put(format!("{base}/proxies/GLOBAL")).header("authorization", &auth).json(&json!({ "name": names[i] })).send().await;
+                if chosen.is_ok_and(|r| r.status().is_success()) {
+                    downloads[i] = Some(download(&dl.url, Some(&proxy), dl.bytes).await);
+                }
+            }
+        }
+        Some((delays, downloads))
     } else {
         None
     };
@@ -371,5 +415,46 @@ mod tests {
         assert_eq!(r["targets"][0]["ok"], false);
         let s = site("no-such-host.invalid", None).await;
         assert_eq!((s["ok"].as_bool(), s["stage"].as_str()), (Some(false), Some("dns")));
+    }
+
+    /// The test core pulls real data through its fastest servers. Needs the real core: PRISM_MIHOMO_BIN or the
+    /// app's own copy; skipped without one.
+    #[tokio::test]
+    async fn a_subscription_test_downloads_through_its_own_core() {
+        let bin = std::env::var("PRISM_MIHOMO_BIN").ok().map(PathBuf::from).filter(|p| p.is_file()).or_else(|| {
+            let p = PathBuf::from(std::env::var("APPDATA").ok()?).join("dev.prismroute.console/connect/core/mihomo.exe");
+            p.is_file().then_some(p)
+        });
+        let Some(bin) = bin else { return eprintln!("no mihomo binary: skipped") };
+        // a local "internet": 204 for the delay check, 3 MB for the download
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let big = String::from_utf8_lossy(&buf[..n]).contains("/big");
+                    let body = if big { vec![b'x'; 3_000_000] } else { Vec::new() };
+                    let status = if big { "200 OK" } else { "204 No Content" };
+                    let _ = s.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                });
+            }
+        });
+        let proxy = |name: &str| serde_yaml::from_str::<serde_yaml::Mapping>(&format!("{{name: {name}, type: direct}}")).unwrap();
+        let proxies = vec![proxy("a"), proxy("b")];
+        let names = vec!["a".to_string(), "b".to_string()];
+        let work = std::env::temp_dir().join(format!("kometfy-probe-{}", uuid::Uuid::new_v4()));
+        let dl = SubDownload { url: format!("{web}/big"), bytes: 2_000_000, servers: 1 };
+        let (delays, downloads) = through_core(&bin, &work, &proxies, &names, &format!("{web}/204"), Some(&dl)).await.expect("the test core started");
+        assert!(delays.iter().all(|&d| d > 0), "{delays:?}");
+        // only the fastest one downloads, and the data came through
+        assert_eq!(downloads.iter().filter(|d| d.is_some()).count(), 1);
+        let d = downloads.into_iter().flatten().next().unwrap();
+        assert_eq!(d["ok"], true, "{d}");
+        assert!(d["bytes"].as_u64().unwrap() >= 2_000_000, "{d}");
+        assert!(!work.exists());
     }
 }

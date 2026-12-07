@@ -42,6 +42,9 @@ pub struct XrayRun {
     pub exe_name: String,
     /// Servers the core itself turned down earlier, name -> its reason. They stay with mihomo.
     pub refused: BTreeMap<String, String>,
+    /// Optional Linux `SO_MARK` (matches mihomo `routing-mark`) so Xray's outbound sockets
+    /// bypass `PrismTun` at the kernel policy-routing layer without looping.
+    pub linux_mark: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -376,6 +379,22 @@ fn xray_log_level(mihomo: &str) -> &'static str {
     }
 }
 
+/// Attach `streamSettings.sockopt.mark` on Linux TUN so Xray's own sockets bypass `PrismTun`.
+fn apply_linux_mark(ob: &mut J, mark: Option<u32>) {
+    let Some(m) = mark else { return };
+    let Some(obj) = ob.as_object_mut() else { return };
+    let stream = obj
+        .entry("streamSettings")
+        .or_insert_with(|| J::Object(Map::new()));
+    let Some(stream_obj) = stream.as_object_mut() else { return };
+    let sockopt = stream_obj
+        .entry("sockopt")
+        .or_insert_with(|| J::Object(Map::new()));
+    if let Some(sockopt_obj) = sockopt.as_object_mut() {
+        sockopt_obj.insert("mark".into(), json!(m));
+    }
+}
+
 /// Hand servers over to Xray. Rewrites `root["proxies"]` in place and returns the Xray config.
 /// Which servers go depends on `run.mode`: `All` takes every server Xray can run; `Auto` takes
 /// the ones that start a TLS handshake, and only while DPI bypass is on.
@@ -418,6 +437,7 @@ pub fn plan(root: &mut Mapping, run: &XrayRun) -> Plan {
         let (tag, user) = (format!("o{i}"), format!("u{i}"));
         let mut ob = ob;
         ob["tag"] = tag.clone().into();
+        apply_linux_mark(&mut ob, run.linux_mark);
         outbounds.push(ob);
         accounts.push(json!({ "user": user, "pass": run.secret }));
         rules.push(json!({ "type": "field", "inboundTag": [INBOUND], "user": [user], "outboundTag": tag }));
@@ -442,7 +462,9 @@ pub fn plan(root: &mut Mapping, run: &XrayRun) -> Plan {
         if !d.max_split.is_empty() {
             f.insert("maxSplit".into(), d.max_split.clone().into());
         }
-        outbounds.push(json!({ "tag": DPI_HOP, "protocol": "freedom", "settings": { "fragment": f } }));
+        let mut hop = json!({ "tag": DPI_HOP, "protocol": "freedom", "settings": { "fragment": f } });
+        apply_linux_mark(&mut hop, run.linux_mark);
+        outbounds.push(hop);
     }
     outbounds.push(json!({ "tag": BLOCK, "protocol": "blackhole" }));
     // nothing but the servers above may leave through this listener
@@ -483,6 +505,7 @@ mod tests {
             log_level: "warning".into(),
             exe_name: "xray.exe".into(),
             refused: BTreeMap::new(),
+            linux_mark: None,
         }
     }
 
@@ -721,5 +744,28 @@ proxies:
         assert!(core_has_fragment_mask(None));
         assert!(!core_has_fragment_mask(Some("v25.12.8")));
         assert!(!core_has_fragment_mask(Some("v1.8.24")));
+    }
+
+    #[test]
+    fn linux_routing_mark_applies_to_xhttp_reality_and_dpi_hop() {
+        let y = "proxies:
+  - {name: Xh, type: vless, server: xh.example.com, port: 443, uuid: 11111111-2222-3333-4444-555555555555, tls: true, servername: max.ru, client-fingerprint: chrome, network: xhttp, xhttp-opts: {path: /xhttp, mode: stream-one}, reality-opts: {public-key: PUBKEY, short-id: 1234abcd}}
+";
+        let mut r = root(y);
+        let mut run = run(XrayMode::All, Some(Dpi::default()));
+        run.core = Some([25, 12, 8]); // forces Cut::Hop (DPI_HOP freedom outbound)
+        run.linux_mark = Some(6666);
+        let p = plan(&mut r, &run);
+        assert_eq!(p.nodes, 1);
+        let c = cfg(&p);
+        let outs = c["outbounds"].as_array().unwrap();
+        let xh = outs.iter().find(|o| o["tag"] == "o0").unwrap();
+        assert_eq!(xh["streamSettings"]["network"], "xhttp");
+        assert_eq!(xh["streamSettings"]["xhttpSettings"]["path"], "/xhttp");
+        assert_eq!(xh["streamSettings"]["xhttpSettings"]["mode"], "stream-one");
+        assert_eq!(xh["streamSettings"]["sockopt"]["dialerProxy"], DPI_HOP);
+        assert_eq!(xh["streamSettings"]["sockopt"]["mark"], 6666);
+        let hop = outs.iter().find(|o| o["tag"] == DPI_HOP).unwrap();
+        assert_eq!(hop["streamSettings"]["sockopt"]["mark"], 6666);
     }
 }

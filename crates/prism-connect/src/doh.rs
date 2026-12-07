@@ -10,14 +10,28 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-/// JSON DNS over HTTPS, reached by address so no lookup is needed to reach them.
-const SERVERS: [&str; 2] = ["https://1.1.1.1/dns-query", "https://8.8.8.8/resolve"];
+/// JSON DNS over HTTPS, reached by IP so no lookup is needed to reach them (raced in parallel so
+/// one throttled resolver like 1.1.1.1 on Russian ISPs never stalls DNS by 6 seconds).
+const SERVERS: [&str; 3] = [
+    "https://8.8.8.8/resolve",
+    "https://1.1.1.1/dns-query",
+    "https://9.9.9.9:5053/dns-query",
+];
 
-/// The system's addresses for a name, or the ones DNS over HTTPS gives when the system has none.
+/// The system's addresses for a name, or the ones DNS over HTTPS gives when the system has none
+/// (or only returned mihomo fake-IPs in `198.18.0.0/15`).
 pub async fn lookup(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
     let system = match tokio::net::lookup_host((host, port)).await {
         Ok(found) => {
-            let all: Vec<SocketAddr> = found.collect();
+            let all: Vec<SocketAddr> = found
+                .filter(|sa| match sa.ip() {
+                    IpAddr::V4(v4) => {
+                        let o = v4.octets();
+                        !(o[0] == 198 && (o[1] == 18 || o[1] == 19)) && !v4.is_unspecified()
+                    }
+                    IpAddr::V6(v6) => !v6.is_unspecified(),
+                })
+                .collect();
             if !all.is_empty() {
                 return Ok(all);
             }
@@ -32,9 +46,11 @@ pub async fn lookup(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
     Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect())
 }
 
+type DnsCache = HashMap<String, (Instant, Vec<IpAddr>)>;
+
 /// Answers kept for ten minutes: the Telegram bridge opens a connection for every chat request.
 async fn cached(host: &str) -> Vec<IpAddr> {
-    static SEEN: OnceLock<Mutex<HashMap<String, (Instant, Vec<IpAddr>)>>> = OnceLock::new();
+    static SEEN: OnceLock<Mutex<DnsCache>> = OnceLock::new();
     let seen = SEEN.get_or_init(Default::default);
     if let Some((at, ips)) = seen.lock().unwrap().get(host) {
         if at.elapsed() < Duration::from_secs(600) {
@@ -49,21 +65,41 @@ async fn cached(host: &str) -> Vec<IpAddr> {
     ips
 }
 
-/// IPv4 addresses for a name from the first resolver that answers.
+/// IPv4 addresses for a name from the fastest resolver that answers (raced in parallel).
 async fn over_https(host: &str) -> Vec<IpAddr> {
     static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
-    let http = HTTP.get_or_init(|| reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(6)).build().unwrap_or_default());
-    for server in SERVERS {
-        let Ok(resp) = http.get(server).query(&[("name", host), ("type", "A")]).header("accept", "application/dns-json").send().await else {
-            continue;
-        };
-        let Ok(v) = resp.json::<Value>().await else { continue };
-        let ips = answers(&v);
-        if !ips.is_empty() {
-            return ips;
-        }
+    let http = HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_default()
+    });
+    let futs = SERVERS.into_iter().map(|server| {
+        let http = http.clone();
+        let host = host.to_string();
+        Box::pin(async move {
+            let resp = http
+                .get(server)
+                .query(&[("name", host.as_str()), ("type", "A")])
+                .header("accept", "application/dns-json")
+                .send()
+                .await
+                .map_err(|_| ())?;
+            let v = resp.json::<Value>().await.map_err(|_| ())?;
+            let ips = answers(&v);
+            if ips.is_empty() {
+                Err(())
+            } else {
+                Ok(ips)
+            }
+        })
+    });
+    match futures_util::future::select_ok(futs).await {
+        Ok((ips, _)) => ips,
+        Err(_) => Vec::new(),
     }
-    Vec::new()
 }
 
 /// The A records of a JSON DNS answer (CNAMEs and the rest are skipped).

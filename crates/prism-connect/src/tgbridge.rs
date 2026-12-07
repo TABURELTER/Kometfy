@@ -552,6 +552,9 @@ async fn open_ws(addr: &str, host: &str, path: &str) -> Result<Ws> {
 /// Ordinary certificate checks against the public roots.
 fn tls() -> TlsConnector {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    // shortcut: rustls 0.23.48 deprecates the ring provider (no post-quantum key exchange); Telegram's web gateways
+    // don't need it, and aws-lc would add a C toolchain to the Android build. Move when rustls drops ring.
+    #[allow(deprecated)]
     let config = CONFIG.get_or_init(|| {
         let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))

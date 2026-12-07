@@ -87,18 +87,29 @@ fn recovery_service_ready(plist_bytes: &[u8], service: &str, disabled: &str) -> 
     if !unique(&format!("system/{RECOVERY_LABEL} = {{")) || !unique(&format!("path = {RECOVERY_PLIST}"))
         || !unique(&format!("program = {RECOVERY_EXECUTABLE}")) || !unique("type = LaunchDaemon")
         || !(unique("run interval = 15 seconds") || unique("start interval = 15 seconds")) { return false; }
+    fn unquote(v: &str) -> &str { v.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(v) }
     let Some(i) = lines.iter().position(|line| *line == "arguments = {") else { return false };
-    if lines.get(i + 1..i + 4) != Some(&[RECOVERY_EXECUTABLE, "--recover-only", "}"][..]) { return false; }
+    if lines.get(i + 1).map(|s| unquote(s)) != Some(RECOVERY_EXECUTABLE)
+        || lines.get(i + 2).map(|s| unquote(s)) != Some("--recover-only")
+        || lines.get(i + 3) != Some(&"}") { return false; }
     let mut disabled_lines = disabled.lines().map(str::trim);
     if !disabled_lines.any(|line| line == "disabled services = {") || !disabled.lines().any(|line| line.trim() == "}") { return false; }
     let needle = format!("\"{RECOVERY_LABEL}\" => ");
     let entries: Vec<_> = disabled.lines().map(str::trim).filter_map(|line| line.strip_prefix(&needle)).collect();
-    // Absent means no override. Duplicates or unknown values are not trusted.
-    entries.is_empty() || (entries.len() == 1 && entries[0] == "enabled")
+    // Absent means no override. macOS 13–15 may print `false` while macOS 15+/26/27 prints `enabled`.
+    entries.is_empty() || (entries.len() == 1 && matches!(entries[0], "enabled" | "false"))
 }
 
 fn reply(output: &mut impl Write, value: &str) -> std::io::Result<()> {
     writeln!(output, "{{\"status\":\"{value}\"}}")?;
+    output.flush()
+}
+
+fn reply_detail(output: &mut impl Write, value: &str, detail: &str) -> std::io::Result<()> {
+    let clean: String = detail.chars().filter(|c| !c.is_control()).take(300).collect();
+    serde_json::to_writer(&mut *output, &serde_json::json!({ "status": value, "detail": clean }))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    output.write_all(b"\n")?;
     output.flush()
 }
 
@@ -164,9 +175,17 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write, backend: &mut im
                     state = State::Recovery(port);
                     match backend.enable(port, &bypass) {
                         Ok(()) => { state = State::Active(port); "active" }
-                        Err(_) => match backend.restore(port) {
-                            Ok(()) => { state = State::Idle; "enable_failed" }
-                            Err(_) => "recovery_required",
+                        Err(enable_err) => match backend.restore(port) {
+                            Ok(()) => {
+                                state = State::Idle;
+                                reply_detail(output, "enable_failed", &enable_err).map_err(|e| e.to_string())?;
+                                continue;
+                            }
+                            Err(restore_err) => {
+                                let detail = format!("enable: {enable_err}; restore: {restore_err}");
+                                reply_detail(output, "recovery_required", &detail).map_err(|e| e.to_string())?;
+                                continue;
+                            }
                         },
                     }
                 }
@@ -184,7 +203,11 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write, backend: &mut im
                                 if shutdown { reply(output, "stopped").map_err(|e| e.to_string())?; return Ok(()); }
                                 "restored"
                             }
-                            Err(_) => { state = State::Recovery(port); "recovery_required" }
+                            Err(restore_err) => {
+                                state = State::Recovery(port);
+                                reply_detail(output, "recovery_required", &restore_err).map_err(|e| e.to_string())?;
+                                continue;
+                            }
                         },
                     }
                 }
@@ -514,12 +537,32 @@ mod tests {
         let enabled = "disabled services = {\n}";
         assert!(recovery_service_ready(plist, &service, enabled));
         assert!(recovery_service_ready(plist, &service, &format!("disabled services = {{\n\"{RECOVERY_LABEL}\" => enabled\n}}")));
+        assert!(recovery_service_ready(plist, &service, &format!("disabled services = {{\n\"{RECOVERY_LABEL}\" => false\n}}")));
         assert!(!recovery_service_ready(plist, &service, &format!("disabled services = {{\n\"{RECOVERY_LABEL}\" => disabled\n}}")));
+        assert!(!recovery_service_ready(plist, &service, &format!("disabled services = {{\n\"{RECOVERY_LABEL}\" => true\n}}")));
+        let quoted_args = service
+            .replace(&format!("\n {RECOVERY_EXECUTABLE}\n --recover-only\n"), &format!("\n \"{RECOVERY_EXECUTABLE}\"\n \"--recover-only\"\n"));
+        assert!(recovery_service_ready(plist, &quoted_args, enabled));
         assert!(!recovery_service_ready(plist, &service, "unrecognized output"));
         assert!(!recovery_service_ready(plist, &service.replace("run interval = 15 seconds", "run interval = 300 seconds"), enabled));
         assert!(!recovery_service_ready(plist, &service.replace("--recover-only", "--other"), enabled));
         assert!(!recovery_service_ready(plist, &service.replace(RECOVERY_PLIST, "/tmp/other.plist"), enabled));
         assert!(!recovery_service_ready(b"not a plist", &service, enabled));
+    }
+
+    #[test]
+    fn error_responses_include_backend_detail() {
+        let mut backend = Fake { fail_enable: true, fail_restore: 0, ..Fake::default() };
+        let (result, output) = run("{\"command\":\"enable\",\"port\":7890,\"bypass\":\"\"}\n{\"command\":\"shutdown\"}\n", &mut backend);
+        assert!(result.is_ok());
+        assert!(output.contains("\"status\":\"enable_failed\""));
+        assert!(output.contains("\"detail\":\"enable\""));
+
+        let mut backend = Fake { fail_enable: true, fail_restore: 1, ..Fake::default() };
+        let (result, output) = run("{\"command\":\"enable\",\"port\":7890,\"bypass\":\"\"}\n{\"command\":\"restore\"}\n{\"command\":\"shutdown\"}\n", &mut backend);
+        assert!(result.is_ok());
+        assert!(output.contains("\"status\":\"recovery_required\""));
+        assert!(output.contains("enable: enable; restore: restore"));
     }
     #[test]
     fn malformed_frame_and_output_failure_restore_before_exit() {

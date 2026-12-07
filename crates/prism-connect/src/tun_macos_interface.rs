@@ -22,7 +22,9 @@ impl TunInterfacePlan {
     pub(crate) fn experimental_ipv4() -> Self {
         Self { mtu: 1500, ipv4: [198, 18, 0, 1] }
     }
+    #[cfg_attr(not(feature = "macos-native-bridge"), allow(dead_code))]
     pub(crate) fn mtu(self) -> i32 { self.mtu }
+    #[cfg_attr(not(feature = "macos-native-bridge"), allow(dead_code))]
     pub(crate) fn ipv4(self) -> std::net::Ipv4Addr { self.ipv4.into() }
 }
 

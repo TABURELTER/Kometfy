@@ -30,9 +30,13 @@ impl Paths {
         self.runtime_dir().join("xray.json")
     }
     /// mihomo home dir (`-d`): config, geodata, cache.db.
-    /// Zapret's unpacked release (see `zapret`).
+    /// Zapret v1 legacy unpacked release (kept only for reference/cleanup).
     pub fn zapret_dir(&self) -> PathBuf {
         self.root.join("zapret")
+    }
+    /// Zapret2 (`winws2.exe` + Lua 5.4 engine + fake blobs + lists).
+    pub fn zapret2_dir(&self) -> PathBuf {
+        self.root.join("zapret2")
     }
     pub fn runtime_dir(&self) -> PathBuf {
         self.root.join("runtime")
@@ -57,6 +61,9 @@ impl Paths {
     }
     pub fn sysproxy_backup(&self) -> PathBuf {
         self.root.join("sysproxy_backup.json")
+    }
+    pub fn warp_account_file(&self) -> PathBuf {
+        self.root.join("warp-account.json")
     }
     pub fn ensure(&self) -> Result<()> {
         for d in [

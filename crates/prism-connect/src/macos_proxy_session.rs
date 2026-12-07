@@ -86,6 +86,7 @@ impl GuardSession {
 
     /// Call only after authenticating the privileged peer and verifying that it
     /// owns this private channel. Every request has one total deadline.
+    #[cfg_attr(not(feature = "macos-native-bridge"), allow(dead_code))]
     pub(crate) fn from_authenticated_stream(stream: UnixStream, timeout: Duration) -> Result<Self, String> {
         if timeout.is_zero() || timeout > Duration::from_secs(30) { return Err("invalid guard timeout".into()); }
         let input = stream.try_clone().map_err(|e| e.to_string())?;
@@ -107,16 +108,19 @@ impl GuardSession {
     }
     /// The supervisor must already be waiting on the one-shot fd channel.
     /// If this fails, the caller must stop the supervisor before retrying.
+    #[cfg_attr(not(feature = "macos-native-bridge"), allow(dead_code))]
     pub(crate) fn prepare_tun(&self) -> Result<String, String> {
         let mut client = self.client.lock().map_err(|_| "proxy guard state is unavailable".to_string())?;
         self.reset_deadline()?;
         client.prepare_tun()
     }
+    #[cfg_attr(not(feature = "macos-native-bridge"), allow(dead_code))]
     pub(crate) fn activate_tun(&self) -> Result<(), String> {
         let mut client = self.client.lock().map_err(|_| "proxy guard state is unavailable".to_string())?;
         self.reset_deadline()?;
         client.activate_tun()
     }
+    #[cfg_attr(not(feature = "macos-native-bridge"), allow(dead_code))]
     pub(crate) fn check_tun_session(&self) -> Result<(), String> {
         let mut client = self.client.lock().map_err(|_| "TUN guard state is unavailable".to_string())?;
         self.reset_deadline()?;
@@ -127,6 +131,7 @@ impl GuardSession {
         self.reset_deadline()?;
         client.restore()
     }
+    #[cfg_attr(not(feature = "macos-native-bridge"), allow(dead_code))]
     pub(crate) fn shutdown(&self) -> Result<(), String> {
         let mut client = self.client.lock().map_err(|_| "proxy guard state is unavailable".to_string())?;
         self.reset_deadline()?;
