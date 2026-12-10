@@ -69,6 +69,12 @@ pub mod name {
     pub const LOG_ERROR: &str = "log_error";
     pub const DPI_OK: &str = "dpi_ok";
     pub const DPI_FAIL: &str = "dpi_fail";
+    /// Seconds a day the app spent connected (any mode), with the DPI bypass running, and with WARP carrying traffic.
+    pub const USE_VPN_S: &str = "use_vpn_s";
+    pub const USE_ZAPRET_S: &str = "use_zapret_s";
+    pub const USE_WARP_S: &str = "use_warp_s";
+    /// Bytes through WARP counted against the daily quota.
+    pub const WARP_BYTES: &str = "warp_bytes";
 }
 
 // Upper bounds of the histogram buckets (a last bucket takes everything above).

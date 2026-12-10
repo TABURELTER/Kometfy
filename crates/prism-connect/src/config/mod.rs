@@ -9,8 +9,8 @@ mod tests_matrix;
 
 pub use overlays::{
     proxy_sites, with_ai, with_dpi, with_games, with_more_ads, with_smart_routing,
-    with_warp_probe_bypass, with_warp_throttle, SmartDpiTarget, ADS_MORE, ADS_MORE_URL, ADS_RULE, AI_SITES, DPI_PROXY,
-    GAME_PROCESSES, GAME_SITES, RU_DIRECT_SITES, WARP_LIMITED_PROXY,
+    with_telegram_web_fallback, with_warp_probe_bypass, with_warp_throttle, SmartDpiTarget, ADS_MORE, ADS_MORE_URL, ADS_RULE, AI_SITES, DPI_PROXY,
+    GAME_PROCESSES, GAME_SITES, RU_DIRECT_SITES, TG_WEB_GROUP, WARP_LIMITED_PROXY,
 };
 #[cfg(any(target_os = "macos", test))]
 pub(crate) use tun::{bind_macos_tun_outbound, configure_preopened_tun};

@@ -579,6 +579,10 @@ pub fn validate(bin: &Path, home: &Path, config: &Path) -> Result<()> {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    if text.trim().is_empty() {
+        // a core that died without a word (a crash, a processor it was not built for): its exit code is all there is
+        return Err(Error::msg(format!("core rejected the config ({})", out.status)));
+    }
     Err(Error::msg(summarize_error(&text)))
 }
 

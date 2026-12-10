@@ -302,6 +302,8 @@ impl Manager {
                 let low = msg.to_ascii_lowercase();
                 let code = if low.contains("windivert") {
                     "zapret.windivert"
+                } else if msg == crate::zapret::OFFLINE {
+                    "zapret.offline"
                 } else if low.contains("strategy") || low.contains("youtube") {
                     "zapret.no_strategy"
                 } else {
@@ -812,6 +814,8 @@ impl Manager {
             },
             other => other.map(|s| s.name),
         };
+        // not one strategy opened YouTube: maybe there is no network at all, not a blocking provider
+        let none_opened = scored.is_empty();
         // none got everything through every time: the best few once more, and the best sum wins
         if found.is_none() && start_err.is_none() {
             scored.sort_by(|a, b| if a.0.beats(&b.0) { std::cmp::Ordering::Less } else if b.0.beats(&a.0) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal });
@@ -865,6 +869,8 @@ impl Manager {
                 } else {
                     let err = if total == 0 {
                         Error::msg("Zapret2 is not installed")
+                    } else if none_opened && !crate::zapret::online().await {
+                        Error::msg(crate::zapret::OFFLINE)
                     } else {
                         Error::ZapretNoStrategy(
                             "none of the strategies got Discord and YouTube video through; the provider blocks them in another way. Smart mode helps here".to_string(),

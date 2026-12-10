@@ -482,6 +482,16 @@ impl Remote {
         Ok(list.into_iter().filter(|t| !t.id.is_empty() && t.id.len() <= 80).take(5).collect())
     }
 
+    /// `GET /v1/catalog`: the provider catalog in its order for this network. `routed` is "vpn" when the request goes
+    /// through the person's VPN, so the server does not take the VPN server's network for theirs.
+    pub async fn catalog(&self, base: &str, routed: &str) -> Result<Value> {
+        let resp = self.http.get(format!("{base}/v1/catalog")).query(&[("routed", routed)]).send().await?;
+        if !resp.status().is_success() {
+            return Err(Error::msg(format!("catalog: {}", resp.status())));
+        }
+        Ok(resp.json().await?)
+    }
+
     pub fn tasks_done(&self) {
         self.mark("tasks");
     }
@@ -685,7 +695,7 @@ pub fn checked(raw: &Value, base: &str) -> RemoteDoc {
     let ads_enabled = s.get("ads_enabled").and_then(Value::as_bool).unwrap_or(true);
     let mut features = BTreeMap::new();
     if let Some(obj) = s.get("features").and_then(Value::as_object) {
-        const ALLOWED_FEATURES: &[&str] = &["ai_access", "games_dns", "adblock", "zapret", "tg_bridge", "warp"];
+        const ALLOWED_FEATURES: &[&str] = &["ai_access", "games_dns", "adblock", "zapret", "tg_bridge", "warp", "catalog"];
         for (id, raw_f) in obj {
             if !ALLOWED_FEATURES.contains(&id.as_str()) {
                 continue;

@@ -61,11 +61,16 @@ impl Manager {
                 return Ok(p);
             }
         }
+        // A processor without AVX2 cannot run mihomo's v3 build (an older download or installer): it dies without a
+        // word. There a core that does not answer `-v` is passed over, so the app offers to download one that runs.
+        let runs = |p: &PathBuf| {
+            !cfg!(target_arch = "x86_64") || crate::coredl::amd64_build() == "amd64" || self.cached_version(p).is_some()
+        };
         let own = self.paths.core_bin();
-        if own.is_file() {
+        if own.is_file() && runs(&own) {
             return Ok(own);
         }
-        if let Some(bundled) = Self::bundled_core() {
+        if let Some(bundled) = Self::bundled_core().filter(|b| runs(b)) {
             return Ok(bundled);
         }
         Err(Error::CoreMissing)

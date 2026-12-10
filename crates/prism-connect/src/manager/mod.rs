@@ -633,12 +633,25 @@ impl Manager {
     /// Android the WebView's page process belongs to another user and cannot be read, but the drawing itself
     /// (the GPU and compositor threads) runs inside the app's own process.
     fn sample_resources(&self) {
-        {
+        let secs = {
             let mut last = self.last_sample.lock().unwrap();
-            if last.elapsed() < Duration::from_secs(30) {
+            let gone = last.elapsed();
+            if gone < Duration::from_secs(30) {
                 return;
             }
             *last = Instant::now();
+            // a sleep or a stuck loop is not time of use
+            gone.as_secs().min(90)
+        };
+        // how long each part is used, for the statistics (only sent with consent revision 4)
+        if self.settings().connected {
+            self.metrics.add(crate::metrics::name::USE_VPN_S, secs);
+            if self.active_warp_running() {
+                self.metrics.add(crate::metrics::name::USE_WARP_S, secs);
+            }
+        }
+        if self.dpi_running() {
+            self.metrics.add(crate::metrics::name::USE_ZAPRET_S, secs);
         }
         let (core, xray) = (self.core.pid(), self.xray.pid());
         #[allow(unused_mut)]
@@ -1007,6 +1020,9 @@ impl Manager {
                                             );
                                             // Checked on every poll, not only when bytes moved: throttled traffic is
                                             // never counted, so the midnight reset must lift the throttle by itself.
+                                            if w_delta > 0 {
+                                                m.metrics.add(crate::metrics::name::WARP_BYTES, w_delta);
+                                            }
                                             let q = if w_delta > 0 {
                                                 m.warp_quota
                                                     .record_bytes(w_delta, m.warp_base_limit_mb(), m.warp_throttle_kbps())

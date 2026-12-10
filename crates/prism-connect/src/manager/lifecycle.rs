@@ -232,6 +232,9 @@ impl Manager {
         // direct ISP latency even on desktop TUN and never count against daily WARP quota).
         if self.active_warp_running() {
             built.yaml = config::with_warp_probe_bypass(&built.yaml)?;
+            // t.me and Telegram's other web domains: the tunnel when it reaches them, direct when it does not
+            let tunnel = built.info.main_groups.first().cloned().unwrap_or_else(|| "PROXY".to_string());
+            built.yaml = config::with_telegram_web_fallback(&built.yaml, &tunnel)?;
             if let Some((up_port, relay_port)) = self.ensure_warp_throttle_relay() {
                 built.yaml = config::with_warp_throttle(&built.yaml, up_port, relay_port)?;
             }

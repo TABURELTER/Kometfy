@@ -585,3 +585,22 @@ proxies:
         let hosts = extract_server_hosts(yaml);
         assert_eq!(hosts, vec!["188.114.97.1".to_string(), "8.39.125.197".to_string()]);
     }
+
+    #[test]
+    fn telegram_web_links_fall_back_to_direct_when_the_tunnel_cannot_reach_them() {
+        let yaml = "proxies: []\nproxy-groups:\n- name: PROXY\n  type: select\n  proxies: [DIRECT]\nrules:\n- IP-CIDR6,fe80::/10,DIRECT,no-resolve\n- MATCH,PROXY\n";
+        let out = with_telegram_web_fallback(&with_telegram_web_fallback(yaml, "PROXY").unwrap(), "PROXY").unwrap();
+        let root: serde_yaml::Mapping = serde_yaml::from_str(&out).unwrap();
+        let groups = root["proxy-groups"].as_sequence().unwrap();
+        let tg: Vec<_> = groups.iter().filter(|g| g["name"].as_str() == Some(TG_WEB_GROUP)).collect();
+        assert_eq!(tg.len(), 1, "applied twice, still one group");
+        assert_eq!(tg[0]["type"].as_str(), Some("fallback"));
+        let members: Vec<_> = tg[0]["proxies"].as_sequence().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert_eq!(members, ["PROXY", "DIRECT"]);
+        let rules: Vec<&str> = root["rules"].as_sequence().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        let at = |r: &str| rules.iter().position(|x| *x == r).unwrap_or_else(|| panic!("{r}"));
+        let tme = format!("DOMAIN-SUFFIX,t.me,{TG_WEB_GROUP}");
+        assert_eq!(rules.iter().filter(|r| **r == tme).count(), 1);
+        assert!(at(LAN_RULES.last().copied().unwrap_or("IP-CIDR6,fe80::/10,DIRECT,no-resolve")) < at(&tme));
+        assert!(at(&tme) < at("MATCH,PROXY"));
+    }

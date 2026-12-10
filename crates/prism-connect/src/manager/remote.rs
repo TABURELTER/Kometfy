@@ -233,6 +233,18 @@ impl Manager {
         }
         let dpi_engine = self.dpi_backend().kind().as_id();
         let net = self.net_info(s).await;
+        // the subscription in use (WARP and local files have no provider): its provider's name, cleaned on the device
+        let sub = {
+            let active = s.active_profile.clone();
+            let store = self.profiles.lock().unwrap();
+            store
+                .items()
+                .iter()
+                .find(|p| Some(&p.id) == active.as_ref() && p.url.is_some() && !p.is_warp)
+                .and_then(|p| p.remote_title.clone().or_else(|| (!p.name_custom).then(|| p.name.clone())))
+                .and_then(|n| provider_name(&n))
+                .unwrap_or_default()
+        };
         let meta = crate::pulse::PulseMeta {
             platform,
             version: env!("CARGO_PKG_VERSION"),
@@ -240,6 +252,7 @@ impl Manager {
             dpi_engine,
             net_type: net["type"].as_str().unwrap_or(""),
             routed: net["routed"].as_str().unwrap_or("direct"),
+            sub: &sub,
         };
         let Some(prepared) = self.pulse.prepare(&today, &iso_week, current, meta) else {
             return;
@@ -288,8 +301,7 @@ impl Manager {
             let names: Vec<String> = subs
                 .iter()
                 .filter_map(|p| p.remote_title.clone().or_else(|| (!p.name_custom).then(|| p.name.clone())))
-                .map(|n| n.chars().filter(|c| !c.is_control()).take(40).collect::<String>().trim().to_string())
-                .filter(|n| n.chars().count() >= 2)
+                .filter_map(|n| provider_name(&n))
                 .take(10)
                 .collect();
             (subs.len(), names)
@@ -340,6 +352,18 @@ impl Manager {
                 }))
             })
             .collect()
+    }
+
+    /// The VPN provider catalog from Kometfy's server, in the order it ranks them for this network; empty when the
+    /// admin switched the catalog off.
+    pub async fn catalog(&self) -> Result<Value> {
+        if !self.remote.doc().settings.feature_enabled("catalog") {
+            return Ok(json!({ "providers": [], "disabled": true }));
+        }
+        let s = self.settings();
+        let base = crate::remote::base_url(&s.backend_url).ok_or_else(|| Error::msg("the server address is not set"))?;
+        let routed = if android_less() && self.tun_on.load(SeqCst) && self.running() && vpn_on(&s) { "vpn" } else { "direct" };
+        self.remote.catalog(&base, routed).await
     }
 
     /// A new consent need not wait for the next ten-minute tick. This only sends the agreed statistics, and
@@ -614,5 +638,50 @@ impl Manager {
         }
         std::fs::rename(&part, file)?;
         Ok(n)
+    }
+}
+
+/// A provider's name as the statistics send it: the title cleaned of what belongs to the user. Panels often put the
+/// user's name, number or traffic into the title ("ivan_42 / Provider VPN", "#4412 — TAB", "Provider | 12.5 GB left"):
+/// those parts are dropped, so one provider is one name and no user is named. `None` when nothing is left.
+pub(crate) fn provider_name(title: &str) -> Option<String> {
+    let clean: String = title.chars().filter(|c| !c.is_control()).collect();
+    let personal = |seg: &str| {
+        let s = seg.trim();
+        let digits = s.chars().filter(char::is_ascii_digit).count();
+        let letters = s.chars().filter(|c| c.is_alphabetic()).count();
+        s.is_empty()
+            || s.contains('@')
+            || s.starts_with('#')
+            || s.contains("{{")
+            // a user name or id: one word with digits or an underscore (ivan_42, user123, id 5512)
+            || (!s.contains(' ') && (digits > 0 || s.contains('_')) && s.chars().count() >= 3)
+            || digits >= 3
+            || letters == 0
+    };
+    let kept: Vec<&str> = clean
+        .split(['|', '/', '\\', '—', '–', '·', '•', ':'])
+        .flat_map(|seg| seg.split(" - "))
+        .map(str::trim)
+        .filter(|seg| !personal(seg))
+        .collect();
+    let name = kept.join(" / ").chars().take(40).collect::<String>().trim().to_string();
+    (name.chars().count() >= 2).then_some(name)
+}
+
+#[cfg(test)]
+mod provider_name_tests {
+    use super::provider_name;
+
+    #[test]
+    fn a_title_loses_the_users_name_and_numbers() {
+        assert_eq!(provider_name("ivan_42 / Example VPN").as_deref(), Some("Example VPN"));
+        assert_eq!(provider_name("#4412 — TAB").as_deref(), Some("TAB"));
+        assert_eq!(provider_name("Example VPN | 12.5 GB").as_deref(), Some("Example VPN"));
+        assert_eq!(provider_name("@ivan_42 - OtherVPN").as_deref(), Some("OtherVPN"));
+        assert_eq!(provider_name("{{username}} / SomePanel").as_deref(), Some("SomePanel"));
+        assert_eq!(provider_name("Example VPN").as_deref(), Some("Example VPN"));
+        assert_eq!(provider_name("Kometfy WARP").as_deref(), Some("Kometfy WARP"));
+        assert_eq!(provider_name("12345"), None);
     }
 }

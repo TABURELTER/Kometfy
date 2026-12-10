@@ -63,13 +63,25 @@ pub struct Release {
     pub sha256: Option<String>,
 }
 
-/// `mihomo-windows-amd64-v1.19.33.zip`, but not the `-compatible`, `-go120` or `-v3-` builds.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn is_plain_amd64(name: &str) -> bool {
-    let Some(ver) = name
-        .strip_prefix("mihomo-windows-amd64-v")
-        .and_then(|r| r.strip_suffix(".zip"))
-    else {
+/// mihomo's plain `amd64` build targets x86-64-v3 (AVX2, BMI2, FMA) and dies before printing a word on older
+/// processors (2-core Celerons and Pentiums, early Core i): those take the `amd64-v1` build.
+pub fn amd64_build() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("bmi2")
+        && std::arch::is_x86_feature_detected!("fma")
+    {
+        return "amd64";
+    }
+    "amd64-v1"
+}
+
+/// `mihomo-windows-amd64-v1.19.33.zip` for `amd64`, `mihomo-windows-amd64-v1-v1.19.33.zip` for `amd64-v1`; never the
+/// `-compatible` or `-goNNN` builds.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn is_plain_windows(name: &str, arch: &str) -> bool {
+    let prefix = format!("mihomo-windows-{arch}-v");
+    let Some(ver) = name.strip_prefix(&prefix).and_then(|r| r.strip_suffix(".zip")) else {
         return false;
     };
     ver.chars().next().is_some_and(|c| c.is_ascii_digit()) && ver.chars().all(|c| c.is_ascii_digit() || c == '.')
@@ -78,13 +90,13 @@ fn is_plain_amd64(name: &str) -> bool {
 /// Pick the right platform asset out of the GitHub "latest release" JSON.
 pub fn pick_asset(release: &Value) -> Option<Release> {
     #[cfg(windows)]
-    return pick(release, is_plain_amd64);
+    return pick(release, |n| is_plain_windows(n, amd64_build()));
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     return pick(release, |n| is_plain_macos(n, "arm64"));
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    return pick(release, |n| is_plain_macos(n, "amd64"));
+    return pick(release, |n| is_plain_macos(n, amd64_build()));
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    return pick(release, |n| is_plain_linux(n, "amd64"));
+    return pick(release, |n| is_plain_linux(n, amd64_build()));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     return pick(release, |n| is_plain_linux(n, "arm64"));
     #[cfg(all(target_os = "linux", target_arch = "arm"))]
@@ -193,13 +205,13 @@ fn release_from_tag(kind: Kind, tag: &str) -> Option<Release> {
     let (repo, asset) = match kind {
         Kind::Mihomo => {
             let file = if cfg!(windows) {
-                format!("mihomo-windows-amd64-{tag}.zip")
+                format!("mihomo-windows-{}-{tag}.zip", amd64_build())
             } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
                 format!("mihomo-darwin-arm64-{tag}.gz")
             } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-                format!("mihomo-darwin-amd64-{tag}.gz")
+                format!("mihomo-darwin-{}-{tag}.gz", amd64_build())
             } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-                format!("mihomo-linux-amd64-{tag}.gz")
+                format!("mihomo-linux-{}-{tag}.gz", amd64_build())
             } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
                 format!("mihomo-linux-arm64-{tag}.gz")
             } else if cfg!(all(target_os = "linux", target_arch = "arm")) {
@@ -541,13 +553,26 @@ mod tests {
                 {"name": "mihomo-windows-amd64-v3-v1.19.33.zip", "browser_download_url": "https://x/v3", "size": 3},
                 {"name": "mihomo-windows-amd64-go120-v1.19.33.zip", "browser_download_url": "https://x/go120", "size": 4},
                 {"name": "mihomo-windows-amd64-v1.19.33.zip", "browser_download_url": "https://x/ok", "size": 13_000_000, "digest": "sha256:ABCDEF"},
+                {"name": "mihomo-windows-amd64-v1-go120-v1.19.33.zip", "browser_download_url": "https://x/v1go", "size": 5},
+                {"name": "mihomo-windows-amd64-v1-v1.19.33.zip", "browser_download_url": "https://x/v1", "size": 13_000_001, "digest": "sha256:FEDCBA"},
             ]
         });
+        // this machine's processor decides between the v3 build and the v1 one
         let r = pick_asset(&rel).unwrap();
         assert_eq!(r.tag, "v1.19.33");
-        assert_eq!(r.url, "https://x/ok");
-        assert_eq!(r.sha256.as_deref(), Some("abcdef"));
+        let (url, sha) = if amd64_build() == "amd64" { ("https://x/ok", "abcdef") } else { ("https://x/v1", "fedcba") };
+        assert_eq!(r.url, url);
+        assert_eq!(r.sha256.as_deref(), Some(sha));
         assert!(pick_asset(&json!({"tag_name": "v1", "assets": []})).is_none());
+    }
+
+    #[test]
+    fn an_old_processor_gets_the_v1_build() {
+        assert!(is_plain_windows("mihomo-windows-amd64-v1.19.33.zip", "amd64"));
+        assert!(!is_plain_windows("mihomo-windows-amd64-v1-v1.19.33.zip", "amd64"));
+        assert!(is_plain_windows("mihomo-windows-amd64-v1-v1.19.33.zip", "amd64-v1"));
+        assert!(!is_plain_windows("mihomo-windows-amd64-v1-go120-v1.19.33.zip", "amd64-v1"));
+        assert!(!is_plain_windows("mihomo-windows-amd64-compatible-v1.19.33.zip", "amd64-v1"));
     }
 
     #[cfg(windows)]

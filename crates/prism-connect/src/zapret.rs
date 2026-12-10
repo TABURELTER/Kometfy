@@ -1481,6 +1481,15 @@ async fn round(
     (ok, of)
 }
 
+/// The search's error when nothing at all opens, not even sites no provider blocks.
+pub const OFFLINE: &str = "the network does not answer: not even ya.ru or vk.com opened";
+
+/// Is there a network at all? A direct TLS handshake with sites no Russian provider blocks.
+pub async fn online() -> bool {
+    let tries = ["ya.ru", "vk.com", "www.cloudflare.com"].map(|h| reach(h, None));
+    futures_util::future::join_all(tries).await.iter().any(|(ok, _)| *ok)
+}
+
 /// A remote test's site check: one TLS handshake with `host` (directly, or through a SOCKS5 proxy).
 pub async fn reach(host: &str, via: Option<&str>) -> (bool, u64) {
     let t = std::time::Instant::now();

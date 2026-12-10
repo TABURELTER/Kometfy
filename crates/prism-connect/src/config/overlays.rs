@@ -553,6 +553,42 @@ pub fn with_ai(yaml: &str, extra: &[String], proxies: &[String]) -> Result<Strin
 
 pub const WARP_LIMITED_PROXY: &str = "WARP-LIMITED";
 
+/// Telegram's web domains (links like t.me/channel, telegram.org, telegra.ph and the pictures of their previews).
+/// Telegram's servers do not always answer Cloudflare WARP's addresses, while some providers restrict t.me directly:
+/// the domains go through a `fallback` group that tries the tunnel first and, when the tunnel cannot reach
+/// `https://t.me/`, goes direct. The app's own MTProto traffic is not touched: it is addressed by IP.
+pub const TG_WEB_GROUP: &str = "Kometfy Telegram";
+const TG_WEB_DOMAINS: [&str; 7] = ["t.me", "telegram.me", "telegram.org", "telegra.ph", "telesco.pe", "telegram-cdn.org", "tdesktop.com"];
+
+pub fn with_telegram_web_fallback(yaml: &str, tunnel_group: &str) -> Result<String> {
+    let mut root: Mapping = serde_yaml::from_str(yaml)?;
+    ensure_seq(&mut root, "proxy-groups");
+    ensure_seq(&mut root, "rules");
+    if let Some(Value::Sequence(groups)) = root.get_mut("proxy-groups") {
+        groups.retain(|g| g.as_mapping().and_then(|m| str_of(m, "name")) != Some(TG_WEB_GROUP));
+        let mut g = Mapping::new();
+        g.insert(k("name"), Value::from(TG_WEB_GROUP));
+        g.insert(k("type"), Value::from("fallback"));
+        g.insert(k("proxies"), Value::Sequence(vec![Value::from(tunnel_group), Value::from("DIRECT")]));
+        g.insert(k("url"), Value::from("https://t.me/"));
+        g.insert(k("interval"), Value::from(300));
+        g.insert(k("timeout"), Value::from(4000));
+        g.insert(k("lazy"), Value::from(true));
+        groups.push(Value::Mapping(g));
+    }
+    if let Some(Value::Sequence(rules)) = root.get_mut("rules") {
+        rules.retain(|r| !r.as_str().is_some_and(|r| r.ends_with(&format!(",{TG_WEB_GROUP}"))));
+        // right after the LAN rules: above the profile's own catch-alls, below the user's rules
+        let at = LAN_RULES
+            .last()
+            .and_then(|last| rules.iter().position(|r| r.as_str() == Some(*last)))
+            .map_or(0, |i| i + 1);
+        let ours = TG_WEB_DOMAINS.iter().map(|d| Value::from(format!("DOMAIN-SUFFIX,{d},{TG_WEB_GROUP}")));
+        rules.splice(at..at, ours);
+    }
+    Ok(serde_yaml::to_string(&root)?)
+}
+
 /// Inject a loopback SOCKS5 listener bound to the active WARP upstream (`AUTO` or single WARP proxy)
 /// (`upstream_port`) and a `WARP-LIMITED` outbound pointing to our local Tokio token-bucket relay
 /// (`relay_port`) so `Manager` can seamlessly throttle WARP traffic after the daily quota expires
