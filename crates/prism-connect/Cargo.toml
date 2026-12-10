@@ -28,7 +28,7 @@ base64 = "0.22"
 url = "2"
 percent-encoding = "2"
 zip = { version = "9", default-features = false, features = ["deflate"] }
-sha2 = "0.10"
+sha2 = "0.11"
 rsa = "0.9"
 if-addrs = "0.15"
 uuid = { workspace = true }
