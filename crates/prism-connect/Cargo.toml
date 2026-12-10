@@ -36,7 +36,7 @@ chrono = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 # Telegram bridge (`tgbridge`) & WarpScout (`warp`): obfuscated2, WireGuard Noise_IKpsk2, MASQUE ECDSA
-aes = "0.8"
+aes = "0.9"
 ctr = "0.9"
 getrandom = "0.2"
 ring = "0.17"
