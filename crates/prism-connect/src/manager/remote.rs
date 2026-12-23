@@ -366,6 +366,146 @@ impl Manager {
         self.remote.catalog(&base, routed).await
     }
 
+    /// Is the free bypass alive, and how quick is it: a handshake with YouTube the way a browser goes (the core's port
+    /// while it runs, else the engine's own; winws2 works on every connection). Without the engine, with a site nobody
+    /// blocks. Milliseconds, 0 for no answer.
+    pub async fn bypass_ping(&self) -> u64 {
+        let port = if self.running() { Some(self.settings().mixed_port) } else { self.dpi_proxy_port() };
+        let via = port.map(|p| format!("socks5h://127.0.0.1:{p}"));
+        let host = if self.dpi_running() { "www.youtube.com" } else { "www.gstatic.com" };
+        let r = crate::probes::opens(host, None, via.as_deref()).await;
+        if r["ok"] == true { r["ms"].as_u64().unwrap_or(0).max(1) } else { 0 }
+    }
+
+    /// The bypass check of the Tools page: which sites open without Kometfy and with it, Telegram's data centers,
+    /// DNS, the core's servers and WARP from this network, and every bypass strategy's score if asked. Each site is
+    /// told to the interface as it answers (`check-site`). Shown to the person; nothing leaves the device until they
+    /// press "send" (`send_diagnosis`).
+    pub async fn diagnose(&self, benchmark: bool) -> Result<Value> {
+        let s = self.settings();
+        let net = self.net_info(&s).await;
+        let core_on = self.running();
+        // winws2 works on every connection of the system: there is no trying without it while it runs
+        let whole_system = cfg!(windows) && self.zapret.pid().is_some();
+        // the system's own route goes into the core: without Kometfy means past it, by the core's DIRECT
+        let tun = android_less() && core_on && self.tun_on.load(SeqCst);
+        // Android's core does not tell our own connections apart, so a page read through WARP would cost quota there
+        let pages = !(cfg!(target_os = "android") && self.active_warp_running());
+
+        let direct = if whole_system {
+            None
+        } else {
+            let runs = crate::probes::CHECK_SITES.iter().filter(|(_, path)| !tun || *path != Some(crate::probes::TRACE)).map(|(host, path)| async move {
+                let row = if tun { self.opens_past_core(host).await } else { crate::probes::opens(host, *path, None).await };
+                self.check_site("direct", row)
+            });
+            Some(futures_util::future::join_all(runs).await)
+        };
+        // through the app's own proxy port: what a browser gets with the app on
+        let via = if core_on { Some(s.mixed_port) } else { self.dpi_proxy_port() }.map(|p| format!("socks5h://127.0.0.1:{p}"));
+        let through_app = if via.is_some() || whole_system {
+            let runs = crate::probes::CHECK_SITES.iter().map(|(host, path)| {
+                let via = via.as_deref();
+                async move { self.check_site("app", crate::probes::opens(host, path.filter(|_| pages), via).await) }
+            });
+            Some(futures_util::future::join_all(runs).await)
+        } else {
+            None
+        };
+        // through TUN the core answers for every address and every name: neither would tell a thing about the provider
+        let telegram = async {
+            let dcs = ["149.154.175.50:443", "149.154.167.51:443", "149.154.175.100:443", "149.154.167.91:443", "149.154.171.5:443"].map(String::from);
+            let mut r = if tun { json!({}) } else { crate::probes::tcp(&dcs).await };
+            if self.tg.lock().unwrap().is_some() {
+                let took = self.tg_check().await;
+                r["bridge"] = json!({ "ok": took.is_ok(), "ms": took.ok() });
+            }
+            r
+        };
+        let dns = async {
+            if tun {
+                return json!({});
+            }
+            let names = ["www.youtube.com", "discord.com", "t.me", "ya.ru"].map(String::from);
+            crate::probes::dns(self.remote.http(), &names).await
+        };
+        let (telegram, dns, core, warp) = tokio::join!(telegram, dns, self.servers_check(core_on), self.warp_check());
+        let bench = if benchmark {
+            match self.dpi_benchmark().await {
+                Ok(rows) => json!(rows),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        } else {
+            Value::Null
+        };
+        let checks = json!({
+            "net": net,
+            "context": { "running": core_on, "tun": tun, "dpi_running": self.dpi_running(), "whole_system": whole_system, "mode": mode_name(&s) },
+            "direct": direct,
+            "through_app": through_app,
+            "telegram_dc": telegram,
+            "dns": dns,
+            "core": core,
+            "warp": warp,
+            "benchmark": bench,
+        });
+        let summary = diagnose_summary(&checks);
+        Ok(json!({ "checks": checks, "summary": summary }))
+    }
+
+    fn check_site(&self, way: &str, row: Value) -> Value {
+        (self.emit)("check-site", json!({ "way": way, "site": row }));
+        row
+    }
+
+    /// Does a site answer the core's own DIRECT, which goes out past TUN? The core tells the time, not the step that broke.
+    async fn opens_past_core(&self, host: &str) -> Value {
+        let path = format!("/proxies/DIRECT/delay?timeout=5000&url={}", utf8_percent_encode(&format!("https://{host}/"), NON_ALPHANUMERIC));
+        match self.controller().request("GET", &path, None).await.ok().and_then(|v| v["delay"].as_u64()).filter(|ms| *ms > 0) {
+            Some(ms) => json!({ "host": host, "ok": true, "ms": ms }),
+            None => json!({ "host": host, "ok": false, "ms": 5000, "stage": "timeout" }),
+        }
+    }
+
+    /// How many servers of the core's main group answer, and the fastest one's delay.
+    async fn servers_check(&self, core_on: bool) -> Value {
+        if !core_on {
+            return Value::Null;
+        }
+        let Some(group) = self.build_info.lock().unwrap().main_groups.first().cloned() else {
+            return json!({ "error": "no main group" });
+        };
+        let path = format!("/group/{}/delay?timeout=3000&url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204", utf8_percent_encode(&group, NON_ALPHANUMERIC));
+        match self.controller().request("GET", &path, None).await {
+            Ok(v) => {
+                let alive: Vec<u64> = v.as_object().into_iter().flatten().filter_map(|(_, d)| d.as_u64()).filter(|d| *d > 0).collect();
+                json!({ "alive": alive.len(), "best_ms": alive.iter().min() })
+            }
+            Err(e) => json!({ "error": crate::diagnostics::scrub(&e.to_string()) }),
+        }
+    }
+
+    /// Sends a bypass check the person looked at, with the diagnostic report (scrubbed of addresses, sites and keys
+    /// on the device), to Kometfy's server. The answer is a short code they give to support; the admin panel finds
+    /// the report by it.
+    pub async fn send_diagnosis(&self, checks: Value) -> Result<String> {
+        let s = self.settings();
+        let base = crate::remote::base_url(&s.backend_url).ok_or_else(|| Error::msg("the server address is not set"))?;
+        let summary = diagnose_summary(&checks);
+        let report = self.diagnostic_report_for(crate::diagnostics::SENT_ON_REQUEST).map(|r| r.text).unwrap_or_else(|e| format!("(no report: {e})"));
+        let text: String = format!("{summary}\n\n{report}").chars().take(200_000).collect();
+        let body = json!({
+            "platform": std::env::consts::OS,
+            "version": env!("CARGO_PKG_VERSION"),
+            "os_version": crate::device::info().os_version,
+            "net": checks["net"]["type"],
+            "routed": checks["net"]["routed"],
+            "checks": checks,
+            "text": text,
+        });
+        self.remote.upload_diagnostics(&base, &body).await
+    }
+
     /// A new consent need not wait for the next ten-minute tick. This only sends the agreed statistics, and
     /// checks the current choices again after network detection so a changed consent is not taken from a stale copy.
     pub(super) fn spawn_initial_stats(self: &Arc<Self>) {
@@ -440,8 +580,13 @@ impl Manager {
                 Ok(best) => json!({ "best": best }),
                 Err(e) => json!({ "error": e.to_string() }),
             },
-            "report" => match self.diagnostic_report() {
+            "report" => match self.diagnostic_report_for(crate::diagnostics::SENT_REMOTELY) {
                 Ok(r) => json!({ "text": r.text.chars().take(60_000).collect::<String>() }),
+                Err(e) => json!({ "error": e.to_string() }),
+            },
+            "warp" => self.warp_check().await,
+            "benchmark" => match self.dpi_benchmark().await {
+                Ok(rows) => json!({ "strategies": rows }),
                 Err(e) => json!({ "error": e.to_string() }),
             },
             // the provider's own servers only, and only on its own channel
@@ -683,5 +828,90 @@ mod provider_name_tests {
         assert_eq!(provider_name("Example VPN").as_deref(), Some("Example VPN"));
         assert_eq!(provider_name("Kometfy WARP").as_deref(), Some("Kometfy WARP"));
         assert_eq!(provider_name("12345"), None);
+    }
+}
+
+/// The auto-diagnostics as text a person reads in a minute: each site ok or not, directly and through the app, the
+/// core's servers, WARP, and every bypass strategy's score.
+pub(crate) fn diagnose_summary(c: &Value) -> String {
+    let mut out = String::from("== Auto-diagnostics ==\n");
+    let ctx = &c["context"];
+    out.push_str(&format!(
+        "Network: {} ({}), mode {}, app running: {}, TUN: {}, bypass engine running: {}\n",
+        c["net"]["type"].as_str().unwrap_or("?"),
+        c["net"]["routed"].as_str().unwrap_or("?"),
+        ctx["mode"].as_str().unwrap_or("?"),
+        ctx["running"],
+        ctx["tun"],
+        ctx["dpi_running"],
+    ));
+    let sites = |title: &str, rows: &Value, out: &mut String| {
+        let Some(rows) = rows.as_array() else { return };
+        out.push_str(&format!("{title}:\n"));
+        for r in rows {
+            let ok = r["ok"].as_bool().unwrap_or(false);
+            let detail = if ok { format!("{} ms", r["ms"]) } else { format!("({}{})", r["stage"].as_str().unwrap_or("?"), r["country"].as_str().map(|c| format!(" {c}")).unwrap_or_default()) };
+            out.push_str(&format!("  {} {} {detail}\n", if ok { "ok  " } else { "FAIL" }, r["host"].as_str().unwrap_or("")));
+        }
+    };
+    if ctx["whole_system"] == true {
+        out.push_str("Without Kometfy: not measured, the bypass works on the whole system\n");
+    }
+    sites("Without Kometfy", &c["direct"], &mut out);
+    sites("With Kometfy", &c["through_app"], &mut out);
+    out.push_str(&format!("Telegram data centers (TCP 443): {}\n", c["telegram_dc"]));
+    out.push_str(&format!("DNS: {}\n", c["dns"]));
+    if !c["core"].is_null() {
+        out.push_str(&format!("Core servers: {}\n", c["core"]));
+    }
+    out.push_str(&format!("WARP: {}\n", c["warp"]));
+    if let Some(rows) = c["benchmark"].as_array() {
+        out.push_str("Bypass strategies (works fully first):\n");
+        let mut rows: Vec<&Value> = rows.iter().collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r["youtube"][0].as_u64().unwrap_or(0) + r["discord"][0].as_u64().unwrap_or(0) + r["sites"][0].as_u64().unwrap_or(0)));
+        for r in rows {
+            if let Some(e) = r["error"].as_str() {
+                out.push_str(&format!("  {}: {e}\n", r["strategy"].as_str().unwrap_or("?")));
+                continue;
+            }
+            let pair = |k: &str| format!("{}/{}", r[k][0], r[k][1]);
+            out.push_str(&format!(
+                "  {}{}: YouTube {}, Discord {}, own sites {}, {:.1} s\n",
+                r["strategy"].as_str().unwrap_or("?"),
+                if r["all"].as_bool().unwrap_or(false) { " (all)" } else { "" },
+                pair("youtube"),
+                pair("discord"),
+                pair("sites"),
+                r["ms"].as_u64().unwrap_or(0) as f64 / 1000.0
+            ));
+        }
+    } else if !c["benchmark"].is_null() {
+        out.push_str(&format!("Bypass strategies: {}\n", c["benchmark"]));
+    }
+    out
+}
+
+#[cfg(test)]
+mod diagnose_summary_tests {
+    use serde_json::json;
+
+    #[test]
+    fn the_summary_reads_sites_and_strategies_best_first() {
+        let c = json!({
+            "net": { "type": "cellular", "routed": "direct" },
+            "context": { "running": true, "tun": false, "dpi_running": false, "mode": "free" },
+            "direct": [{ "host": "ya.ru", "ok": true, "ms": 40 }, { "host": "www.youtube.com", "ok": false, "ms": 4000, "stage": "reset" }, { "host": "chatgpt.com", "ok": false, "ms": 90, "stage": "country", "country": "RU" }],
+            "through_app": null,
+            "telegram_dc": {}, "dns": {}, "core": null, "warp": { "active": false },
+            "benchmark": [
+                { "strategy": "weak", "youtube": [1, 5], "discord": [0, 4], "sites": [0, 0], "all": false, "ms": 3000 },
+                { "strategy": "best", "youtube": [5, 5], "discord": [4, 4], "sites": [0, 0], "all": true, "ms": 2500 },
+            ],
+        });
+        let s = super::diagnose_summary(&c);
+        assert!(s.contains("ok   ya.ru 40 ms"));
+        assert!(s.contains("FAIL www.youtube.com (reset)") && s.contains("FAIL chatgpt.com (country RU)"), "{s}");
+        assert!(!s.contains("With Kometfy"));
+        assert!(s.find("best (all): YouTube 5/5").unwrap() < s.find("weak: YouTube 1/5").unwrap());
     }
 }

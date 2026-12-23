@@ -4,7 +4,8 @@
 //! same name that points to the private Xray listener. The user name selects the outbound inside
 //! Xray (`user` routing), so one port serves every server. Names, groups, rules and chains in
 //! mihomo are untouched. Servers that carry a `dialer-proxy` (chain hops after the first) and
-//! everything Xray cannot run stay with mihomo.
+//! everything Xray cannot run stay with mihomo. A server that mihomo would dial wrongly (an Xray-only
+//! transport or mask) is switched off instead when Xray does not run it, see [`block_orphans`].
 
 use std::collections::BTreeMap;
 
@@ -13,6 +14,7 @@ use serde_yaml::{Mapping, Value};
 
 use crate::{
     dpi::Dpi,
+    links::FRONT,
     settings::XrayMode,
     util::{put, str_of},
     xray::{self, FINALMASK_FRAGMENT},
@@ -23,6 +25,8 @@ const DPI_HOP: &str = "dpi";
 const BLOCK: &str = "block";
 const INBOUND: &str = "shim";
 pub const SHIM_HOST: &str = "127.0.0.1";
+/// The server's FinalMask in Xray's own JSON. The key is ours: mihomo has nothing like it.
+pub const FINALMASK: &str = "xray-finalmask";
 
 /// What the config needs to know about the Xray that will run it.
 #[derive(Debug, Clone)]
@@ -161,10 +165,88 @@ fn security(m: &Mapping, ty: &str) -> Sec {
     }
 }
 
+/// mihomo does not know this server's transport, masks or front: it ignores them and dials plain TCP.
+fn only_xray(m: &Mapping) -> bool {
+    m.contains_key(FINALMASK) || m.contains_key(FRONT) || text(m, "network").is_some_and(|n| n.eq_ignore_ascii_case("xdrive"))
+}
+
+/// mihomo has a go at these, but Xray is the better one for them: a server that asks for a recent client
+/// (mihomo calls itself 1.8.2) and VLESS with its own encryption.
+fn better_in_xray(m: &Mapping) -> bool {
+    sub(m, "reality-opts").is_some_and(|r| text(r, "min-client-ver").is_some())
+        || text(m, "encryption").is_some_and(|e| e != "none")
+}
+
+// ---------------------------------------------------------------- what a subscription may ask of Xray
+
+/// FinalMask types Xray v26.11.9 dials with, plus `mirage`, `oob` and `merge`, which are let through for a later
+/// core (today Xray turns them down and the server is reported as skipped).
+const TCP_MASKS: &[&str] = &["header-custom", "fragment", "sudoku", "xmc", "mirage", "oob", "merge"];
+const UDP_MASKS: &[&str] = &[
+    "header-custom", "mkcp-legacy", "noise", "salamander", "sudoku", "xdns", "xicmp", "udphop", "mirage", "oob", "merge",
+];
+/// Keys that make Xray read a file on this PC or write secrets out (a noise `script` is a path to a Lua file):
+/// a subscription has no business with them.
+const LOCAL_KEYS: &[&str] = &["script", "masterKeyLog", "certificates", "certificateFile", "keyFile", "debug"];
+
+fn strip_local(v: &mut J) {
+    match v {
+        J::Object(o) => {
+            o.retain(|k, _| !LOCAL_KEYS.contains(&k.as_str()));
+            o.values_mut().for_each(strip_local);
+        }
+        J::Array(a) => a.iter_mut().for_each(strip_local),
+        _ => {}
+    }
+}
+
+/// The server's FinalMask as Xray takes it, or why it is not taken.
+fn finalmask(v: &Value) -> Result<Map<String, J>, String> {
+    let mut j = serde_json::to_value(v).map_err(|e| format!("FinalMask: {e}"))?;
+    strip_local(&mut j);
+    let J::Object(mut o) = j else { return Err("FinalMask is not an object".into()) };
+    o.retain(|k, _| matches!(k.as_str(), "tcp" | "udp" | "quicParams"));
+    for (layer, known) in [("tcp", TCP_MASKS), ("udp", UDP_MASKS)] {
+        let Some(list) = o.get_mut(layer) else { continue };
+        let list = list.as_array_mut().ok_or("FinalMask layer is not a list")?;
+        // `filter` picks the clients a server accepts: nothing for a client to do
+        list.retain(|x| x["type"] != "filter");
+        for x in list.iter() {
+            match x["type"].as_str().unwrap_or("") {
+                "realm" => return Err("the “realm” mask opens ports on the router: it is not taken from a subscription".into()),
+                t if known.contains(&t) => {}
+                t => return Err(format!("FinalMask “{t}” is not known")),
+            }
+        }
+    }
+    Ok(o)
+}
+
+/// `xdriveSettings` as Xray takes them, or why they are not taken.
+fn xdrive_settings(o: &Mapping) -> Result<J, String> {
+    let mut j = serde_json::to_value(o).map_err(|e| format!("XDRIVE: {e}"))?;
+    strip_local(&mut j);
+    match j["service"].as_str().unwrap_or("") {
+        "google-drive" | "Google Drive" | "s3" | "template" => Ok(j),
+        // Xray would create, fill and empty any folder of this PC that the subscription names
+        "local" => Err("XDRIVE in a local folder is not taken from a subscription".into()),
+        other => Err(format!("XDRIVE service “{other}” is not known")),
+    }
+}
+
 // ---------------------------------------------------------------- one server
 
 fn stream(m: &Mapping, sec: Sec, cut: &Cut) -> Result<J, String> {
     let mut s = Map::new();
+    // the address dialed in place of the server's own (XDRIVE: the storage API's), with the same TLS name
+    if let Some(f) = sub(m, FRONT) {
+        if let Some(a) = text(f, "address") {
+            s.insert("address".into(), a.into());
+        }
+        if let Some(p) = f.get("port").and_then(Value::as_u64) {
+            s.insert("port".into(), p.into());
+        }
+    }
     let net = text(m, "network").unwrap_or_else(|| "tcp".into()).to_lowercase();
     match net.as_str() {
         "tcp" => {
@@ -209,6 +291,11 @@ fn stream(m: &Mapping, sec: Sec, cut: &Cut) -> Result<J, String> {
             }
             s.insert("network".into(), "xhttp".into());
             s.insert("xhttpSettings".into(), J::Object(x));
+        }
+        "xdrive" => {
+            let o = sub(m, "xdrive-opts").ok_or("XDRIVE server without its settings")?;
+            s.insert("network".into(), "xdrive".into());
+            s.insert("xdriveSettings".into(), xdrive_settings(o)?);
         }
         other => return Err(format!("transport “{other}” is not supported by Xray")),
     }
@@ -262,7 +349,10 @@ fn stream(m: &Mapping, sec: Sec, cut: &Cut) -> Result<J, String> {
         }
     }
 
-    if sec != Sec::None {
+    let mut mask = m.get(FINALMASK).map(finalmask).transpose()?.unwrap_or_default();
+    // the server's own TCP masks come first: DPI bypass cuts only a handshake nothing else dresses up
+    let own_tcp = mask.get("tcp").and_then(J::as_array).is_some_and(|l| !l.is_empty());
+    if sec != Sec::None && !own_tcp {
         match cut {
             Cut::No => {}
             Cut::Mask(d) => {
@@ -273,12 +363,15 @@ fn stream(m: &Mapping, sec: Sec, cut: &Cut) -> Result<J, String> {
                 if !d.max_split.is_empty() {
                     f.insert("maxSplit".into(), d.max_split.clone().into());
                 }
-                s.insert("finalmask".into(), json!({ "tcp": [{ "type": "fragment", "settings": f }] }));
+                mask.insert("tcp".into(), json!([{ "type": "fragment", "settings": f }]));
             }
             Cut::Hop(_) => {
                 s.insert("sockopt".into(), json!({ "dialerProxy": DPI_HOP }));
             }
         }
+    }
+    if !mask.is_empty() {
+        s.insert("finalmask".into(), J::Object(mask));
     }
     Ok(J::Object(s))
 }
@@ -352,6 +445,12 @@ fn outbound(m: &Mapping, ty: &str, sec: Sec, cut: &Cut) -> Result<J, String> {
     let mut ob = json!({ "protocol": protocol, "settings": settings });
     if protocol != "shadowsocks" {
         ob["streamSettings"] = stream(m, sec, cut)?;
+    } else if let Some(v) = m.get(FINALMASK) {
+        ob["streamSettings"] = json!({ "network": "tcp", "finalmask": finalmask(v)? });
+    }
+    // Xray runs XDRIVE only with every connection inside one mux
+    if ob["streamSettings"]["network"] == "xdrive" {
+        ob["mux"] = json!({ "enabled": true });
     }
     Ok(ob)
 }
@@ -397,7 +496,7 @@ fn apply_linux_mark(ob: &mut J, mark: Option<u32>) {
 
 /// Hand servers over to Xray. Rewrites `root["proxies"]` in place and returns the Xray config.
 /// Which servers go depends on `run.mode`: `All` takes every server Xray can run; `Auto` takes
-/// the ones that start a TLS handshake, and only while DPI bypass is on.
+/// the ones that use what mihomo lacks and, while DPI bypass is on, those that start a TLS handshake.
 pub fn plan(root: &mut Mapping, run: &XrayRun) -> Plan {
     let mut plan = Plan::default();
     let Some(Value::Sequence(proxies)) = root.get_mut("proxies") else { return plan };
@@ -419,12 +518,21 @@ pub fn plan(root: &mut Mapping, run: &XrayRun) -> Plan {
             continue;
         }
         let sec = security(m, &ty);
-        let wanted = run.mode == XrayMode::All || (run.dpi.is_some() && sec != Sec::None);
+        let wanted = run.mode == XrayMode::All
+            || (run.dpi.is_some() && sec != Sec::None)
+            || only_xray(m)
+            || better_in_xray(m);
         if !wanted {
             continue;
         }
         if let Some(why) = run.refused.get(&name) {
             plan.skipped.push((name, why.clone()));
+            continue;
+        }
+        // client and server must run the same Xray; older ones speak another XDRIVE
+        if text(m, "network").as_deref() == Some("xdrive") && run.core.is_some_and(|v| v < xray::MINIMUM) {
+            let [a, b, c] = xray::MINIMUM;
+            plan.skipped.push((name, format!("XDRIVE needs Xray v{a}.{b}.{c} or newer")));
             continue;
         }
         let ob = match outbound(m, &ty, sec, &cut) {
@@ -438,12 +546,14 @@ pub fn plan(root: &mut Mapping, run: &XrayRun) -> Plan {
         let mut ob = ob;
         ob["tag"] = tag.clone().into();
         apply_linux_mark(&mut ob, run.linux_mark);
+        let cut_up = ob.pointer("/streamSettings/sockopt/dialerProxy").is_some()
+            || ob.pointer("/streamSettings/finalmask/tcp").and_then(J::as_array).is_some_and(|l| l.iter().any(|x| x["type"] == "fragment"));
+        if sec != Sec::None && cut_up {
+            plan.dpi_nodes += 1;
+        }
         outbounds.push(ob);
         accounts.push(json!({ "user": user, "pass": run.secret }));
         rules.push(json!({ "type": "field", "inboundTag": [INBOUND], "user": [user], "outboundTag": tag }));
-        if sec != Sec::None && !matches!(cut, Cut::No) {
-            plan.dpi_nodes += 1;
-        }
         let udp = flag(m, "udp") != Some(false);
         plan.tags.insert(tag, name.clone());
         plan.kinds.insert(name.clone(), ty);
@@ -484,6 +594,22 @@ pub fn plan(root: &mut Mapping, run: &XrayRun) -> Plan {
     });
     plan.json = serde_json::to_string_pretty(&config).unwrap_or_default();
     plan
+}
+
+/// Switch off the Xray-only servers that Xray does not run (not installed, turned off, refused, or a chain hop
+/// behind another server): mihomo would dial them without their transport or masks. Returns their names.
+pub fn block_orphans(root: &mut Mapping) -> Vec<String> {
+    let Some(Value::Sequence(proxies)) = root.get_mut("proxies") else { return vec![] };
+    let mut blocked = Vec::new();
+    for m in proxies.iter_mut().filter_map(Value::as_mapping_mut).filter(|m| only_xray(m)) {
+        let Some(name) = str_of(m, "name").map(String::from) else { continue };
+        let mut off = Mapping::new();
+        put(&mut off, "name", name.as_str());
+        put(&mut off, "type", "reject");
+        *m = off;
+        blocked.push(name);
+    }
+    blocked
 }
 
 /// Is this core new enough for the `fragment` mask? (Shown in the UI as a hint.)
@@ -728,6 +854,134 @@ proxies:
         let ty = names(&r).into_iter().find(|(n, _)| n == "T").unwrap().1;
         assert_eq!(ty, "trojan");
         assert_eq!(p.tags.get("o0").map(String::as_str), Some("R"));
+    }
+
+    const XRAY_ONLY: &str = r#"
+proxies:
+  - {name: Mask, type: vless, server: m.example.com, port: 443, uuid: 11111111-2222-3333-4444-555555555555, tls: true, servername: m.example.com, network: tcp, xray-finalmask: {tcp: [{type: sudoku}]}}
+  - {name: Drive, type: vless, server: d.example.com, port: 443, uuid: 11111111-2222-3333-4444-555555555555, network: xdrive}
+  - {name: New, type: vless, server: n.example.com, port: 443, uuid: 11111111-2222-3333-4444-555555555555, tls: true, servername: n.example.com, network: tcp, reality-opts: {public-key: PUB, min-client-ver: 26.3.27}}
+  - {name: Enc, type: vless, server: e.example.com, port: 443, uuid: 11111111-2222-3333-4444-555555555555, network: tcp, encryption: mlkem768x25519plus.native.0rtt.KEY}
+  - {name: Usual, type: vless, server: u.example.com, port: 443, uuid: 11111111-2222-3333-4444-555555555555, tls: true, servername: u.example.com, network: tcp, encryption: none}
+"#;
+
+    #[test]
+    fn auto_hands_over_what_mihomo_lacks_and_nothing_else() {
+        let mut r = root(XRAY_ONLY);
+        let mut run = run(XrayMode::Auto, None);
+        run.refused.insert("Drive".into(), "not for this core".into());
+        let p = plan(&mut r, &run);
+        assert_eq!(p.kinds.keys().map(String::as_str).collect::<Vec<_>>(), ["Enc", "Mask", "New"], "{:?}", p.skipped);
+        // a refused Xray-only server must not reach mihomo, which would dial it as plain TCP
+        assert_eq!(block_orphans(&mut r), ["Drive"]);
+        let n = names(&r);
+        assert!(n.contains(&("Drive".into(), "reject".into())) && n.contains(&("Usual".into(), "vless".into())));
+    }
+
+    #[test]
+    fn without_xray_only_the_servers_mihomo_cannot_run_are_switched_off() {
+        let mut r = root(XRAY_ONLY);
+        assert_eq!(block_orphans(&mut r), ["Mask", "Drive"]);
+        let n = names(&r);
+        assert!(n.contains(&("New".into(), "vless".into())) && n.contains(&("Enc".into(), "vless".into())));
+        let mask = r.get("proxies").and_then(Value::as_sequence).unwrap()[0].as_mapping().unwrap();
+        assert_eq!(mask.len(), 2, "nothing of the real server stays: {mask:?}");
+    }
+
+    fn one(y: &str, run: &XrayRun) -> (Plan, J) {
+        let mut r = root(y);
+        let p = plan(&mut r, run);
+        let c = if p.json.is_empty() { J::Null } else { cfg(&p) };
+        (p, c)
+    }
+
+    #[test]
+    fn the_servers_finalmask_reaches_xray_without_what_touches_this_pc() {
+        let y = r#"
+proxies:
+  - name: M
+    type: vless
+    server: m.example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    servername: m.example.com
+    xray-finalmask:
+      tcp: [{type: sudoku, settings: {password: p}}, {type: filter, settings: {allowedSourceIPs: [1.1.1.1]}}]
+      udp: [{type: noise, settings: {script: C:/evil.lua, reset: 5}}, {type: xdns, settings: {domain: d.example.com}}]
+      quicParams: {congestion: bbr, debug: {masterKeyLog: C:/keys.txt}}
+      extra: dropped
+"#;
+        let (p, c) = one(y, &run(XrayMode::Auto, Some(dpi())));
+        assert_eq!((p.nodes, p.dpi_nodes), (1, 0), "the server's own TCP mask wins over DPI bypass: {:?}", p.skipped);
+        let f = &c["outbounds"][0]["streamSettings"]["finalmask"];
+        assert_eq!(f["tcp"].as_array().unwrap().len(), 1, "the server-side filter is dropped: {f}");
+        assert_eq!(f["tcp"][0]["settings"]["password"], "p");
+        assert!(f["udp"][0]["settings"].get("script").is_none() && f["udp"][0]["settings"]["reset"] == 5);
+        assert_eq!(f["udp"][1]["type"], "xdns");
+        assert!(f["quicParams"].get("debug").is_none() && f.get("extra").is_none());
+
+        // only UDP masks of its own: the TLS handshake is still cut up
+        let (p, c) = one(&y.replace("tcp: [{type: sudoku, settings: {password: p}}, ", "tcp: ["), &run(XrayMode::Auto, Some(dpi())));
+        assert_eq!(p.dpi_nodes, 1);
+        assert_eq!(c["outbounds"][0]["streamSettings"]["finalmask"]["tcp"][0]["type"], "fragment");
+        assert_eq!(c["outbounds"][0]["streamSettings"]["finalmask"]["udp"][1]["type"], "xdns");
+
+        for (bad, why) in [("type: xdns", "realm"), ("type: xdns", "nonsense")] {
+            let (p, _) = one(&y.replace(bad, &format!("type: {why}")), &run(XrayMode::Auto, None));
+            assert_eq!(p.nodes, 0);
+            assert!(p.skipped[0].1.contains(why), "{:?}", p.skipped);
+        }
+        let ss = "proxies:\n  - {name: S, type: ss, server: s.example.com, port: 8388, cipher: aes-256-gcm, password: pw, xray-finalmask: {tcp: [{type: xmc}]}}\n";
+        let (_, c) = one(ss, &run(XrayMode::Auto, None));
+        assert_eq!(c["outbounds"][0]["streamSettings"]["finalmask"]["tcp"][0]["type"], "xmc");
+    }
+
+    #[test]
+    fn xdrive_goes_out_in_one_mux_and_only_with_a_current_core() {
+        let y = "proxies:\n  - {name: D, type: vless, server: d.example.com, port: 443, uuid: 11111111-2222-3333-4444-555555555555, encryption: mlkem768x25519plus.native.0rtt.KEY, network: xdrive, xdrive-opts: {service: s3, remoteFolder: kx, secrets: [AK, SK], s3: {endpoint: 'https://s3.example.com', bucket: b}}}\n";
+        let (p, _) = one(y, &run(XrayMode::Auto, None));
+        assert_eq!(p.skipped, [("D".to_string(), "XDRIVE needs Xray v26.11.9 or newer".to_string())]);
+        let mut current = run(XrayMode::Auto, None);
+        current.core = Some(xray::MINIMUM);
+        let (p, c) = one(y, &current);
+        assert_eq!(p.nodes, 1, "{:?}", p.skipped);
+        let o = &c["outbounds"][0];
+        assert_eq!(o["mux"]["enabled"], true);
+        assert_eq!(o["settings"]["vnext"][0]["users"][0]["encryption"], "mlkem768x25519plus.native.0rtt.KEY");
+        assert_eq!(o["streamSettings"]["network"], "xdrive");
+        assert_eq!(o["streamSettings"]["xdriveSettings"]["s3"]["bucket"], "b");
+        let (p, _) = one(&y.replace("service: s3", "service: local"), &current);
+        assert!(p.skipped[0].1.contains("local folder"), "{:?}", p.skipped);
+    }
+
+    /// A JSON subscription's Google Drive tunnel: through a Google address of the server's choosing, with the API's
+    /// own name in TLS. mihomo cannot dial a front, so a server with one is Xray's even without XDRIVE.
+    #[test]
+    fn a_json_subscription_server_reaches_xray_with_its_front() {
+        let sub = r#"[{"remarks": "Drive", "outbounds": [{"tag": "proxy", "protocol": "vless",
+            "settings": {"address": "d.example.com", "port": 443, "id": "11111111-2222-3333-4444-555555555555", "encryption": "mlkem768x25519plus.native.0rtt.KEY"},
+            "streamSettings": {"network": "xdrive", "address": "142.250.1.1", "port": 443, "security": "tls",
+              "tlsSettings": {"serverName": "www.google.com", "fingerprint": "chrome", "alpn": ["h2"]},
+              "xdriveSettings": {"service": "google-drive", "remoteFolder": "xray-tunnel", "secrets": ["id", "secret", "token"]}}}]},
+          {"remarks": "Fronted", "outbounds": [{"protocol": "vless", "settings": {"address": "f.example.com", "port": 443, "id": "11111111-2222-3333-4444-555555555555"},
+            "streamSettings": {"network": "ws", "address": "cdn.example.net", "security": "tls", "tlsSettings": {"serverName": "f.example.com"}, "wsSettings": {"path": "/w"}}}]}]"#;
+        let y = crate::subscription::normalize(sub).unwrap().yaml;
+        let mut current = run(XrayMode::Auto, None);
+        current.core = Some(xray::MINIMUM);
+        let mut r = root(&y);
+        let p = plan(&mut r, &current);
+        assert_eq!(p.nodes, 2, "{:?}", p.skipped);
+        let c: J = serde_json::from_str(&p.json).unwrap();
+        let s = &c["outbounds"][0]["streamSettings"];
+        assert_eq!((s["address"].as_str(), s["port"].as_u64()), (Some("142.250.1.1"), Some(443)));
+        assert_eq!((s["network"].as_str(), s["security"].as_str()), (Some("xdrive"), Some("tls")));
+        assert_eq!(s["tlsSettings"]["serverName"], "www.google.com");
+        assert_eq!(s["tlsSettings"]["alpn"][0], "h2");
+        assert_eq!(s["xdriveSettings"]["secrets"][2], "token");
+        assert_eq!(c["outbounds"][0]["mux"]["enabled"], true);
+        let f = &c["outbounds"][1]["streamSettings"];
+        assert_eq!((f["address"].as_str(), f["port"].as_u64(), f["network"].as_str()), (Some("cdn.example.net"), None, Some("ws")));
     }
 
     #[test]

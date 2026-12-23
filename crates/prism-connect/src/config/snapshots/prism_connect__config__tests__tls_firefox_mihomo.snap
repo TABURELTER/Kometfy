@@ -1,0 +1,9 @@
+---
+source: crates/prism-connect/src/config/tests.rs
+expression: fps(&on)
+---
+R: firefox
+Bare: firefox
+Ios: firefox
+Plain: -
+Rand: random

@@ -84,10 +84,17 @@ pub struct DnsSettings {
     pub override_profile: bool,
     pub enhanced_mode: String,
     pub fake_ip_range: String,
+    /// Asked all at once, and the first answer wins, a forged "no such site" too: only encrypted ones by default.
     pub nameserver: Vec<String>,
+    /// Plain resolvers: they find the encrypted ones' own names, and answer when no encrypted one found an address.
     pub default_nameserver: Vec<String>,
+    /// Empty: servers' names are looked up like any other.
     pub proxy_server_nameserver: Vec<String>,
 }
+
+/// The defaults up to 1.1.1, with plain DNS racing the encrypted one: Russian providers now forge its answers.
+const PLAIN_RACE: [&str; 3] = ["https://dns.google/dns-query", "https://1.1.1.1/dns-query", "77.88.8.8"];
+const PLAIN_RACE_PROXY: [&str; 3] = ["77.88.8.8", "https://dns.google/dns-query", "https://1.1.1.1/dns-query"];
 
 impl Default for DnsSettings {
     fn default() -> Self {
@@ -95,17 +102,14 @@ impl Default for DnsSettings {
             override_profile: true,
             enhanced_mode: "fake-ip".into(),
             fake_ip_range: "198.18.0.1/16".into(),
+            // by address, so no plain lookup can hide them; Yandex's is the one left under whitelists
             nameserver: vec![
-                "https://dns.google/dns-query".into(),
+                "https://8.8.8.8/dns-query".into(),
                 "https://1.1.1.1/dns-query".into(),
-                "77.88.8.8".into(),
+                "https://common.dot.dns.yandex.net/dns-query".into(),
             ],
             default_nameserver: vec!["77.88.8.8".into(), "8.8.8.8".into(), "1.1.1.1".into()],
-            proxy_server_nameserver: vec![
-                "77.88.8.8".into(),
-                "https://dns.google/dns-query".into(),
-                "https://1.1.1.1/dns-query".into(),
-            ],
+            proxy_server_nameserver: Vec::new(),
         }
     }
 }
@@ -116,11 +120,23 @@ impl Default for DnsSettings {
 pub enum XrayMode {
     /// Never. DPI bypass is ignored too.
     Off,
-    /// Only the servers that need it: with DPI bypass on, those that start a TLS handshake.
+    /// Only the servers that need it: those that use what mihomo lacks and, with DPI bypass on,
+    /// those that start a TLS handshake.
     #[default]
     Auto,
     /// Every server Xray can run (VLESS, VMess, Trojan, Shadowsocks).
     All,
+}
+
+/// The TLS fingerprint (uTLS) servers show the network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TlsFingerprint {
+    /// What each server asks for.
+    #[default]
+    Auto,
+    /// Firefox in place of Chrome, Safari, iOS and Edge: some networks break VLESS + Reality with those.
+    Firefox,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -393,6 +409,9 @@ pub struct Settings {
     pub check_updates: bool,
     pub xray: XraySettings,
     pub dpi: DpiSettings,
+    /// TLS compatibility mode: the fingerprint servers show, in mihomo and in Xray alike.
+    #[serde(default)]
+    pub tls_fingerprint: TlsFingerprint,
     /// Send the device id (HWID) and the OS name when a subscription is downloaded.
     pub hwid: bool,
     /// Keep local statistics about connections, failures and resource use. They never leave this PC.
@@ -475,6 +494,7 @@ impl Default for Settings {
             check_updates: true,
             xray: XraySettings::default(),
             dpi: DpiSettings::default(),
+            tls_fingerprint: TlsFingerprint::Auto,
             hwid: true,
             metrics: true,
             app_mode: AppMode::default(),
@@ -500,11 +520,20 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
+        let mut s = match std::fs::read_to_string(path) {
             Ok(t) => serde_json::from_str(&t).unwrap_or_default(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self { consent_fresh: true, ..Self::default() },
             Err(_) => Self::default(),
+        };
+        // the old defaults move to the new ones; lists the user wrote stay theirs
+        let new = DnsSettings::default();
+        if s.dns.nameserver == PLAIN_RACE {
+            s.dns.nameserver = new.nameserver;
         }
+        if s.dns.proxy_server_nameserver == PLAIN_RACE_PROXY {
+            s.dns.proxy_server_nameserver = new.proxy_server_nameserver;
+        }
+        s
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -554,6 +583,7 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"mixed_port": 1234, "tun": {"stack": "system"}}"#).unwrap();
         assert_eq!(s.mixed_port, 1234);
         assert_eq!(s.xray.mode, XrayMode::Auto);
+        assert_eq!(s.tls_fingerprint, TlsFingerprint::Auto);
         assert!(!s.dpi.enabled && s.dpi.follow_subscription && s.hwid);
         assert_eq!((s.app_mode, s.tg.port), (AppMode::SmartHybridVpn, 1443));
         // a settings file from before the free mode's main switch keeps running what it ran
@@ -562,6 +592,23 @@ mod tests {
         assert!(!Settings::default().free_on, "a fresh install starts nothing before the first press");
         let s: Settings = serde_json::from_str(r#"{"app_mode": "FreeAntiDPI"}"#).unwrap();
         assert_eq!(s.app_mode, AppMode::FreeAntiDpi);
+    }
+
+    #[test]
+    fn the_old_dns_defaults_move_off_plain_dns_and_a_users_own_lists_stay() {
+        let dir = std::env::temp_dir().join(format!("kometfy-dns-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("settings.json");
+        let old = serde_json::json!({"dns": {"nameserver": PLAIN_RACE, "proxy_server_nameserver": PLAIN_RACE_PROXY}});
+        std::fs::write(&file, old.to_string()).unwrap();
+        let s = Settings::load(&file);
+        assert_eq!(s.dns.nameserver, DnsSettings::default().nameserver);
+        assert!(s.dns.proxy_server_nameserver.is_empty());
+        let own = serde_json::json!({"dns": {"nameserver": ["77.88.8.8"], "proxy_server_nameserver": ["1.1.1.1"]}});
+        std::fs::write(&file, own.to_string()).unwrap();
+        let s = Settings::load(&file);
+        assert_eq!((s.dns.nameserver, s.dns.proxy_server_nameserver), (vec!["77.88.8.8".to_string()], vec!["1.1.1.1".to_string()]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -591,6 +638,9 @@ mod tests {
         s.apply_patch(serde_json::json!({"dpi": {"enabled": true, "length": " 50 - 90 "}, "xray": {"mode": "all"}}))
             .unwrap();
         assert_eq!(s.xray.mode, XrayMode::All);
+        s.apply_patch(serde_json::json!({"tls_fingerprint": "firefox"})).unwrap();
+        assert_eq!(s.tls_fingerprint, TlsFingerprint::Firefox);
+        assert!(s.clone().apply_patch(serde_json::json!({"tls_fingerprint": "edge"})).is_err(), "only what the app offers");
         s.dpi.normalize().unwrap();
         assert_eq!((s.dpi.length.as_str(), s.dpi.interval.as_str()), ("50-90", "10-20"));
         s.dpi.length = "abc".into();

@@ -69,13 +69,18 @@ pub fn decide_driver_action(
     DriverAction::Healthy
 }
 
+/// The error when the service cannot be reset: Windows keeps it "marked for deletion" (win32 1072) while another
+/// program still holds the driver open, and no new one loads until then. `winws2` would start and filter nothing.
+pub const STUCK: &str = "windivert: the WinDivert driver is waiting for removal: close other DPI tools (zapret, GoodbyeDPI) or restart the computer";
+
 /// Check the `WinDivert` kernel service on Windows and reset it if disabled or pointing at a stale
-/// / legacy `WinDivert64.sys` path. Best-effort: logs warnings and never panics.
+/// / legacy `WinDivert64.sys` path. Best-effort: logs warnings and never panics; `Err(STUCK)` only when the old
+/// service is stuck waiting for removal, so nothing that needs WinDivert can work until it is gone.
 #[cfg(windows)]
-pub fn ensure_healthy(expected_sys: &Path) {
+pub fn ensure_healthy(expected_sys: &Path) -> Result<(), &'static str> {
     use std::time::{Duration, Instant};
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, GetLastError, ERROR_SERVICE_DOES_NOT_EXIST},
+        Foundation::{CloseHandle, GetLastError, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE},
         System::Services::{
             CloseServiceHandle, ControlService, DeleteService, OpenSCManagerW, OpenServiceW,
             QueryServiceConfigW, QueryServiceStatus, QUERY_SERVICE_CONFIGW, SC_MANAGER_CONNECT,
@@ -94,7 +99,7 @@ pub fn ensure_healthy(expected_sys: &Path) {
     unsafe {
         let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
         if scm.is_null() {
-            return;
+            return Ok(());
         }
         let svc = OpenServiceW(scm, svc_name.as_ptr(), SERVICE_QUERY_CONFIG);
         if svc.is_null() {
@@ -103,7 +108,7 @@ pub fn ensure_healthy(expected_sys: &Path) {
             if err != ERROR_SERVICE_DOES_NOT_EXIST {
                 tracing::debug!("windivert: OpenServiceW(QUERY_CONFIG) failed with win32 {err}");
             }
-            return;
+            return Ok(());
         }
         let mut needed: u32 = 0;
         QueryServiceConfigW(svc, std::ptr::null_mut(), 0, &mut needed);
@@ -161,7 +166,13 @@ pub fn ensure_healthy(expected_sys: &Path) {
                     }
                 }
                 if DeleteService(svc) == 0 {
-                    tracing::warn!("windivert: DeleteService returned win32 {}", GetLastError());
+                    let err = GetLastError();
+                    tracing::warn!("windivert: DeleteService returned win32 {err}");
+                    if err == ERROR_SERVICE_MARKED_FOR_DELETE {
+                        CloseServiceHandle(svc);
+                        CloseServiceHandle(scm);
+                        return Err(STUCK);
+                    }
                 } else {
                     tracing::info!("windivert: stale service deleted; winws2 will register the new driver");
                 }
@@ -171,10 +182,13 @@ pub fn ensure_healthy(expected_sys: &Path) {
         let _ = CloseHandle;
         CloseServiceHandle(scm);
     }
+    Ok(())
 }
 
 #[cfg(not(windows))]
-pub fn ensure_healthy(_expected_sys: &Path) {}
+pub fn ensure_healthy(_expected_sys: &Path) -> Result<(), &'static str> {
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {

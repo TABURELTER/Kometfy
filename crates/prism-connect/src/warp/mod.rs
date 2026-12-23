@@ -121,6 +121,13 @@ pub fn build_mihomo_yaml(
     Err(not_built_in())
 }
 
+pub mod config {
+    /// WARP's nodes go into files of their own in the closed app; there are none here.
+    pub fn with_slots(yaml: &str, _dir: &std::path::Path, _own_profile: bool) -> crate::error::Result<String> {
+        Ok(yaml.to_string())
+    }
+}
+
 pub mod account {
     pub use super::{MasqueCredentials, WarpAccount};
 

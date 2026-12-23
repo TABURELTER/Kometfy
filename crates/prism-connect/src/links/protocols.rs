@@ -6,7 +6,7 @@ use serde_yaml::{Mapping, Value};
 use url::Url;
 
 use crate::util::{put, strs};
-use super::{apply_tls, apply_transport, b64_decode_any, csv, dec, host_port, name_of, opt, query, truthy, Q};
+use super::{apply_finalmask, apply_tls, apply_transport, b64_decode_any, csv, dec, host_port, name_of, opt, query, truthy, Q};
 
 pub(super) fn parse_vless(u: &Url) -> Result<Mapping, String> {
     let q = query(u);
@@ -33,7 +33,10 @@ pub(super) fn parse_vless(u: &Url) -> Result<Mapping, String> {
     }
     let sec = opt(&q, "security").unwrap_or("none").to_lowercase();
     if sec == "tls" || sec == "reality" || sec == "xtls" {
-        apply_tls(&mut m, &q, "servername", &host, true);
+        // XDRIVE speaks TLS to the storage's API and to the links it hands out, each under its own name: Xray puts
+        // the host of every request there unless told a name, and the server's address is never the right one
+        let xdrive = opt(&q, "type").is_some_and(|t| t.eq_ignore_ascii_case("xdrive"));
+        apply_tls(&mut m, &q, "servername", if xdrive { "" } else { &host }, true);
     }
     if sec == "reality" {
         let mut r = Mapping::new();
@@ -45,6 +48,7 @@ pub(super) fn parse_vless(u: &Url) -> Result<Mapping, String> {
         }
     }
     apply_transport(&mut m, opt(&q, "type").unwrap_or("tcp"), &q)?;
+    apply_finalmask(&mut m, &q)?;
     Ok(m)
 }
 
@@ -83,6 +87,15 @@ pub(super) fn parse_vmess(body: &str) -> Result<Mapping, String> {
     if matches!(s("allowInsecure").as_deref(), Some("1") | Some("true")) {
         q.insert("allowinsecure".into(), "1".into());
     }
+    match j.get("fm") {
+        Some(J::String(fm)) => {
+            q.insert("fm".into(), fm.clone());
+        }
+        Some(fm @ J::Object(_)) => {
+            q.insert("fm".into(), fm.to_string());
+        }
+        _ => {}
+    }
 
     let mut m = Mapping::new();
     put(&mut m, "name", s("ps").unwrap_or_else(|| format!("{host}:{port}")));
@@ -98,6 +111,7 @@ pub(super) fn parse_vmess(body: &str) -> Result<Mapping, String> {
         apply_tls(&mut m, &q, "servername", &default_sni, true);
     }
     apply_transport(&mut m, &net, &q)?;
+    apply_finalmask(&mut m, &q)?;
     Ok(m)
 }
 
@@ -120,6 +134,7 @@ pub(super) fn parse_trojan(u: &Url) -> Result<Mapping, String> {
     put(&mut m, "udp", true);
     apply_tls(&mut m, &q, "sni", &host, false);
     apply_transport(&mut m, opt(&q, "type").unwrap_or("tcp"), &q)?;
+    apply_finalmask(&mut m, &q)?;
     Ok(m)
 }
 
@@ -177,6 +192,7 @@ pub(super) fn parse_ss(rest: &str) -> Result<Mapping, String> {
         if let Some(plugin) = pairs.get("plugin") {
             apply_ss_plugin(&mut m, plugin)?;
         }
+        apply_finalmask(&mut m, &pairs)?;
     }
     Ok(m)
 }

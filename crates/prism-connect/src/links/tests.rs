@@ -181,3 +181,34 @@ Endpoint = 188.114.97.1:2408
         assert_eq!(s(&mq, "private-key"), sec1);
         assert_eq!(s(&mq, "public-key"), spki);
     }
+
+    #[test]
+    fn finalmask_and_xdrive_from_3x_ui_links() {
+        let fm = r#"{"tcp":[{"type":"sudoku","settings":{"password":"p"}}],"udp":[{"type":"noise","settings":{"reset":0}}]}"#;
+        let enc = percent_encoding::utf8_percent_encode(fm, percent_encoding::NON_ALPHANUMERIC).to_string();
+        let m = parse_link(&format!("vless://uuid@h.example.com:443?encryption=mlkem768x25519plus.native.0rtt.KEY&security=tls&sni=h.example.com&type=tcp&fm={enc}#v")).unwrap();
+        assert_eq!(s(&m, "encryption"), "mlkem768x25519plus.native.0rtt.KEY");
+        let mask = m.get("xray-finalmask").and_then(Value::as_mapping).unwrap();
+        let tcp = mask.get("tcp").and_then(Value::as_sequence).unwrap();
+        assert_eq!(tcp[0].get("type").and_then(Value::as_str), Some("sudoku"));
+        assert_eq!(tcp[0].get("settings").and_then(|x| x.get("password")).and_then(Value::as_str), Some("p"));
+
+        let t = parse_link(&format!("trojan://pw@h.example.com:443?sni=h.example.com&fm={enc}#t")).unwrap();
+        assert!(t.contains_key("xray-finalmask"));
+        let ss = parse_link(&format!("ss://{}@1.2.3.4:8388?fm={enc}#s", base64_std("aes-256-gcm:pw"))).unwrap();
+        assert!(ss.contains_key("xray-finalmask"));
+        let vm = format!(r#"{{"v":"2","ps":"vm","add":"1.2.3.4","port":"443","id":"uuid","net":"tcp","tls":"tls","fm":{}}}"#, serde_json::to_string(fm).unwrap());
+        assert!(parse_link(&format!("vmess://{}", base64_std(&vm))).unwrap().contains_key("xray-finalmask"));
+
+        let xd = r#"{"service":"s3","remoteFolder":"kx","secrets":["AK","SK"],"s3":{"endpoint":"https://s3.example.com","bucket":"b"}}"#;
+        let enc = percent_encoding::utf8_percent_encode(xd, percent_encoding::NON_ALPHANUMERIC).to_string();
+        let m = parse_link(&format!("vless://uuid@d.example.com:443?encryption=mlkem768x25519plus.native.0rtt.KEY&type=xdrive&xdriveSettings={enc}#d")).unwrap();
+        assert_eq!(s(&m, "network"), "xdrive");
+        let o = m.get("xdrive-opts").and_then(Value::as_mapping).unwrap();
+        assert_eq!(o.get("service").and_then(Value::as_str), Some("s3"));
+
+        assert!(parse_link("vless://uuid@d.example.com:443?type=xdrive#d").unwrap_err().contains("xdriveSettings"));
+        assert!(parse_link("vless://uuid@h.example.com:443?fm=%5B1%5D#v").unwrap_err().contains("bad fm"));
+        assert!(parse_link("vless://uuid@h.example.com:443?fm=%7Bnope#v").unwrap_err().contains("bad fm"));
+    }
+

@@ -104,17 +104,15 @@ impl Manager {
     /// do (or is not installed, which is then reported as the issue).
     pub(super) fn xray_plan_input(&self, s: &Settings, refused: &BTreeMap<String, String>) -> Option<XrayRun> {
         let dpi = self.effective_dpi(s).map(|(d, _)| d);
-        let wanted = match s.xray.mode {
-            XrayMode::Off => false,
-            XrayMode::All => true,
-            XrayMode::Auto => dpi.is_some(),
-        };
-        if !wanted {
-            self.set_xray_issue(None);
+        self.set_xray_issue(None);
+        if s.xray.mode == XrayMode::Off {
             return None;
         }
         let Some(bin) = self.resolve_xray() else {
-            self.set_xray_issue(Some("missing".into()));
+            // in `Auto` without DPI bypass only the profile can need it: `build_config` asks it
+            if s.xray.mode == XrayMode::All || dpi.is_some() {
+                self.set_xray_issue(Some("missing".into()));
+            }
             return None;
         };
         let (port, secret) = self.xray_endpoint();

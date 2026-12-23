@@ -28,7 +28,14 @@ pub(crate) fn bind_macos_tun_outbound(yaml: &str, interface: &str) -> Result<Str
         // Provider contents may be downloaded or refreshed after startup and
         // can override the global interface binding. Refuse this mode until
         // their effective per-node settings can be checked continuously.
-        if !providers.is_empty() {
+        // The app's own files are not such: it writes them itself and never binds a node in them.
+        let own = |id: &Value, p: &Value| {
+            id.as_str().is_some_and(|id| {
+                id.strip_prefix(super::OWN_PROVIDER).is_some_and(|n| n.parse::<usize>().is_ok())
+                    && p.as_mapping().is_some_and(|p| str_of(p, "type") == Some("file") && str_of(p, "path") == Some(format!("./{id}.yaml").as_str()))
+            })
+        };
+        if !providers.iter().all(|(id, p)| own(id, p)) {
             return Err(Error::msg("macOS TUN does not yet support external proxy providers; use an imported server list or system proxy"));
         }
     }

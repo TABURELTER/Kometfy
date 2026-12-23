@@ -145,21 +145,25 @@ pub fn recent_app_logs(limit: usize) -> Vec<AppLogEntry> {
 }
 
 /// Snapshot the last `n` breadcrumbs, strictly scrubbed for anonymous incident reporting.
-/// Drops any core traffic lines (`a --> b`) so visited sites never appear.
+/// Drops any core traffic lines (`a --> b`) so visited sites never appear. A line that repeats stands once, where it
+/// was last seen, with its count: the Telegram bridge alone used to fill all the places and hide what came before.
 pub fn scrubbed_breadcrumbs(n: usize) -> Vec<String> {
-    let entries = recent_app_logs(n.min(MAX_BREADCRUMBS) * 2);
-    let mut out = Vec::new();
-    for e in entries {
+    let n = n.min(MAX_BREADCRUMBS);
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for e in recent_app_logs(MAX_APP_LOGS).into_iter().rev() {
         if e.msg.contains(" --> ") {
             continue;
         }
         let scrubbed = diagnostics::scrub(&e.msg);
         let line = format!("[{}:{}] {}", e.level, e.module, scrubbed);
         let truncated: String = line.chars().take(220).collect();
-        out.push(truncated);
+        if let Some(seen) = out.iter_mut().find(|(l, _)| *l == truncated) {
+            seen.1 += 1;
+        } else if out.len() < n {
+            out.push((truncated, 1));
+        }
     }
-    let skip = out.len().saturating_sub(n.min(MAX_BREADCRUMBS));
-    out.split_off(skip)
+    out.into_iter().rev().map(|(l, times)| if times > 1 { format!("{l} ×{times}") } else { l }).collect()
 }
 
 /// Extract an OS / Win32 / POSIX numeric error code from an error string (e.g. `os error 104`,
@@ -266,6 +270,8 @@ pub fn build_incident(
     raw_message: &str,
     ctx: &IncidentContext,
 ) -> IncidentReport {
+    // a line about a connection (`a --> b match X using Group[Server]`) names the site, the group and the server
+    let raw_message = raw_message.split(" --> ").next().unwrap_or_default();
     let os_errno = extract_os_errno(raw_message);
     let message: String = diagnostics::scrub(raw_message)
         .chars()
@@ -453,6 +459,30 @@ mod tests {
         assert!(!r1.message.contains("Dmitry"));
         assert!(r1.breadcrumbs.iter().all(|b| !b.contains("secret.site.com")));
         assert!(r1.breadcrumbs.iter().all(|b| !b.contains("abc123456789012345678901234")));
+    }
+
+    #[test]
+    fn a_report_never_names_the_server_of_a_connection() {
+        let r = build_incident(
+            "core_exit",
+            "core.exit",
+            "fatal",
+            "Core stopped unexpectedly. [TCP] mihomo --> a.example:443 match Match using Other[Somebody's VPN Netherlands]",
+            &IncidentContext::default(),
+        );
+        assert_eq!(r.message, "Core stopped unexpectedly. [TCP] mihomo");
+    }
+
+    #[test]
+    fn repeated_breadcrumbs_stand_once_with_their_count() {
+        record_app_log("INFO", "prism_connect::manager", "breadcrumb before the flood");
+        for _ in 0..60 {
+            record_app_log("WARN", "prism_connect::tgbridge", "breadcrumb flood: the bridge lost its gateway");
+        }
+        let b = scrubbed_breadcrumbs(25);
+        assert!(b.iter().any(|l| l.ends_with("breadcrumb before the flood")), "{b:?}");
+        assert_eq!(b.iter().filter(|l| l.contains("breadcrumb flood")).count(), 1);
+        assert!(b.iter().any(|l| l.ends_with("lost its gateway ×60")), "{b:?}");
     }
 
     #[test]

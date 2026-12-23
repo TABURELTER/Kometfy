@@ -300,3 +300,86 @@ fn config_matrix_snapshots_and_mihomo_validation() {
 fn win_smart_settings() -> crate::settings::SmartSettings {
     crate::settings::SmartSettings::default()
 }
+
+/// The DNS section in the mihomo the app runs: plain DNS that forges "no such site" at once never beats the
+/// encrypted resolvers' later answer, and still answers when every encrypted one is out of reach.
+#[test]
+fn a_forged_answer_from_plain_dns_never_wins() {
+    use serde_yaml::{Mapping, Value};
+    use std::net::UdpSocket;
+    use std::time::{Duration, Instant};
+    let Some(bin) = find_mihomo() else { return };
+    // forged: NXDOMAIN at once; honest: 192.0.2.7 a moment later
+    fn resolver(forged: bool) -> u16 {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = s.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut b = [0u8; 512];
+            while let Ok((n, from)) = s.recv_from(&mut b) {
+                let q = &b[12..n];
+                let question = &q[..q.iter().position(|&x| x == 0).unwrap() + 5];
+                let mut r = b[..2].to_vec();
+                if forged {
+                    r.extend([0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0]);
+                    r.extend(question);
+                } else {
+                    std::thread::sleep(Duration::from_millis(150));
+                    r.extend([0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+                    r.extend(question);
+                    r.extend([0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7]);
+                }
+                let _ = s.send_to(&r, from);
+            }
+        });
+        port
+    }
+    // (rcode, first address) mihomo gives for a name, once it listens
+    fn ask(port: u16, name: &str) -> Option<(u8, Option<[u8; 4]>)> {
+        let c = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // short: the first tries come before mihomo listens; a slow answer is asked again and comes from its cache
+        c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut q = vec![0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in name.split('.') {
+            q.push(label.len() as u8);
+            q.extend(label.as_bytes());
+        }
+        q.extend([0, 0, 1, 0, 1]);
+        c.send_to(&q, ("127.0.0.1", port)).ok()?;
+        let mut r = [0u8; 512];
+        let n = c.recv(&mut r).ok()?;
+        let answers = u16::from_be_bytes([r[6], r[7]]);
+        let ip = (answers > 0).then(|| [r[n - 4], r[n - 3], r[n - 2], r[n - 1]]);
+        Some((r[3] & 15, ip))
+    }
+    let built = super::build(None, None, &Settings::default(), &[], false).unwrap();
+    let root: Mapping = serde_yaml::from_str(&built.yaml).unwrap();
+    let dns = root.get("dns").and_then(Value::as_mapping).unwrap().clone();
+    let (honest, forged) = (resolver(false), resolver(true));
+    let dead = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    for (name, nameserver, fallback, want) in [
+        ("forged", honest, forged, (0, Some([192, 0, 2, 7]))),
+        ("dead", dead, honest, (0, Some([192, 0, 2, 7]))),
+    ] {
+        let listen = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut d = dns.clone();
+        d.insert("listen".into(), format!("127.0.0.1:{listen}").into());
+        d.insert("enhanced-mode".into(), "redir-host".into());
+        d.insert("nameserver".into(), vec![format!("127.0.0.1:{nameserver}")].into());
+        d.insert("fallback".into(), vec![format!("127.0.0.1:{fallback}")].into());
+        let mut cfg = Mapping::new();
+        cfg.insert("dns".into(), Value::Mapping(d));
+        let dir = std::env::temp_dir().join(format!("kometfy-dns-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.yaml"), serde_yaml::to_string(&cfg).unwrap()).unwrap();
+        let mut core = Command::new(&bin).arg("-d").arg(&dir).spawn().unwrap();
+        let started = Instant::now();
+        let mut got = None;
+        while got.is_none() && started.elapsed() < Duration::from_secs(15) {
+            got = ask(listen, &format!("{name}.kometfy.example"));
+        }
+        let _ = core.kill();
+        let _ = core.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, Some(want), "{name}");
+    }
+}

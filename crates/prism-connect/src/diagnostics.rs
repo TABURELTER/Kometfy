@@ -234,10 +234,17 @@ pub fn metrics_text(s: &Summary) -> String {
     t
 }
 
+/// Where the report goes, said in its header: saved for the person to share themselves,
+pub const EXPORTED: &str = "Read it before you share it; the app sends it nowhere.";
+/// sent with the bypass check they asked to send,
+pub const SENT_ON_REQUEST: &str = "Sent to Kometfy's support because you asked for it after the bypass check.";
+/// or sent by a task from Kometfy's server, which runs only with that consent.
+pub const SENT_REMOTELY: &str = "Sent automatically because “Network checks” is on in Settings.";
+
 /// Header, notice and the sections in order.
-pub fn assemble(sections: &[(&str, String)]) -> String {
+pub fn assemble(sections: &[(&str, String)], notice: &str) -> String {
     let mut t = format!(
-        "Kometfy diagnostic report\nCreated: {} UTC\n\nThis report holds no server addresses, site names, subscription links, device id or credentials: they are\ncut out of the logs and never gathered. Read it before you share it; the app sends it nowhere.\n",
+        "Kometfy diagnostic report\nCreated: {} UTC\n\nThis report holds no server addresses, site names, subscription links, device id or credentials: they are\ncut out of the logs and never gathered. {notice}\n",
         Utc::now().format("%Y-%m-%d %H:%M:%S")
     );
     for (title, body) in sections {
@@ -344,5 +351,17 @@ mod tests {
         let t = metrics_text(&m.summary(30));
         assert!(t.contains("successful: 1") && t.contains("not counted against Kometfy") && t.contains("connect_duration_ms"), "{t}");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_header_says_where_the_report_goes() {
+        let sections = [("App", "Kometfy".to_string())];
+        let saved = assemble(&sections, EXPORTED);
+        assert!(saved.contains("the app sends it nowhere") && saved.contains("\n## App\nKometfy\n"));
+        for notice in [SENT_ON_REQUEST, SENT_REMOTELY] {
+            let sent = assemble(&sections, notice);
+            assert!(sent.contains(notice) && !sent.contains("sends it nowhere"), "{sent}");
+        }
+        assert!(SENT_REMOTELY.contains("Network checks"), "named as the switch in Settings is");
     }
 }

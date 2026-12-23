@@ -183,6 +183,7 @@ rules:
         name: "Duo".into(),
         hops: vec!["A".into(), "B".into()],
         profile: None,
+        ..Default::default()
     };
     let rule = |kind: &str, value: &str, target: &str| {
         UserRule {
@@ -332,6 +333,7 @@ rules:
         name: "Duo".into(),
         hops: vec!["a".into(), "b".into()],
         profile: None,
+        ..Default::default()
     };
     for (tun_on, stack) in [(true, "mixed"), (true, "gvisor"), (true, "system"), (false, "mixed")] {
         settings.tun.stack = stack.into();
@@ -340,6 +342,42 @@ rules:
         mihomo::validate(Path::new(&core.path), &paths.runtime_dir(), &paths.runtime_config())
             .unwrap_or_else(|e| panic!("core rejected tun={tun_on} stack={stack}: {e}\n{}", built.yaml));
     }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A profile edit the core refuses leaves the old profile on disk, with its own server count in the index (the one
+/// the lists show, and the one on disk for the next start).
+#[tokio::test]
+#[ignore = "needs a mihomo core on this machine"]
+async fn a_refused_profile_edit_is_rolled_back_whole() {
+    let root = std::env::temp_dir().join(format!("prism-e2e-edit-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let paths = Paths::new(root.join("data"));
+    let core = discover::candidates(&paths).into_iter().next().expect("no mihomo core found on this machine");
+    let m = Manager::new(root.join("data"), Arc::new(|_, _| {})).unwrap();
+    m.update_settings(json!({ "mixed_port": 27797, "controller_port": 27798, "auto_start_core": false })).await.unwrap();
+    m.install_core(Some(core.path.clone())).await.unwrap();
+    m.import_profile("socks5://127.0.0.1:1#a\nsocks5://127.0.0.1:2#b", Some("p".into())).await.unwrap();
+    m.start_core().await.unwrap();
+    let id = m.state().settings.active_profile.clone().unwrap();
+    let count = |m: &Manager| m.state().profiles.iter().find(|p| p.id == id).map(|p| p.nodes);
+
+    let bad = "proxies:
+  - {name: a, type: socks5, server: 127.0.0.1, port: 1}
+  - {name: b, type: socks5, server: 127.0.0.1, port: 2}
+  - {name: c, type: ss, server: 127.0.0.1, port: 3, cipher: bogus-cipher, password: x}
+";
+    let err = m.write_profile(&id, bad).await.expect_err("the core takes no unknown cipher").to_string();
+    assert!(err.contains("bogus-cipher"), "{err}");
+    assert_eq!(m.profile_nodes(&id).unwrap().len(), 2, "the old text is back");
+    assert_eq!(count(&m), Some(2), "with its own count");
+    assert!(m.state().core.running, "the core keeps the old config");
+    m.shutdown();
+    drop(m);
+
+    let again = Manager::new(root.join("data"), Arc::new(|_, _| {})).unwrap();
+    assert_eq!(count(&again), Some(2), "and so does the index on disk");
+    again.shutdown();
     let _ = fs::remove_dir_all(&root);
 }
 

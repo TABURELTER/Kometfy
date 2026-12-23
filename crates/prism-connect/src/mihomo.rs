@@ -199,6 +199,8 @@ pub(crate) struct CoreIdentity(#[cfg_attr(not(any(test, target_os = "macos")), a
 #[derive(Default)]
 pub struct Core {
     inner: Mutex<Option<Running>>,
+    /// How the last process ended by itself: "exit code: 2", "signal: 9 (SIGKILL)".
+    last_exit: Mutex<String>,
 }
 
 #[cfg(windows)]
@@ -470,11 +472,28 @@ impl Core {
         }
     }
 
+    /// Still running? If it ended by itself, how it ended is kept for `last_exit`.
+    fn alive(&self, r: &mut Running) -> bool {
+        match r.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(status)) => {
+                *self.last_exit.lock().unwrap() = status.to_string();
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// How the core ended the last time it stopped by itself; empty when it never did.
+    pub fn last_exit(&self) -> String {
+        self.last_exit.lock().unwrap().clone()
+    }
+
     /// Some(pid) while the process is alive. Clears the slot once it has exited.
     pub fn pid(&self) -> Option<u32> {
         let mut g = self.inner.lock().unwrap();
         let alive = match g.as_mut() {
-            Some(r) => matches!(r.child.try_wait(), Ok(None)).then_some(r.pid),
+            Some(r) => self.alive(r).then_some(r.pid),
             None => None,
         };
         if alive.is_none() {
@@ -487,7 +506,7 @@ impl Core {
     #[cfg(target_os = "macos")]
     pub(crate) fn live_identity(&self) -> Option<CoreIdentity> {
         let mut slot = self.inner.lock().ok()?;
-        let live = slot.as_mut().and_then(|r| matches!(r.child.try_wait(), Ok(None)).then(|| r.identity.clone()));
+        let live = slot.as_mut().and_then(|r| self.alive(r).then(|| r.identity.clone()));
         if live.is_none() { *slot = None; }
         live
     }
@@ -586,6 +605,57 @@ pub fn validate(bin: &Path, home: &Path, config: &Path) -> Result<()> {
     Err(Error::msg(summarize_error(&text)))
 }
 
+/// A domain rule set holding only `kometfy.invalid`, as `mihomo convert-ruleset domain text` packs it.
+const PLACEHOLDER_MRS: [u8; 56] = [
+    0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x00, 0x5d, 0x01, 0x00, 0xb4, 0x01, 0x4d, 0x52, 0x53, 0x01, 0x00, 0x80, 0x6a, 0xaa,
+    0xaa, 0xaa, 0x00, 0x0f, 0x64, 0x69, 0x6c, 0x61, 0x76, 0x6e, 0x69, 0x2e, 0x79, 0x66, 0x74, 0x65, 0x6d, 0x6f, 0x6b,
+    0x05, 0x00, 0x60, 0xa0, 0x9d, 0xe7, 0x68, 0x66, 0xc1, 0x32, 0x01, 0xae, 0xd3, 0x02, 0x32, 0x9e, 0x8e, 0xab,
+];
+
+/// The core lets no connection through until its rule sets are loaded, and downloads one that is not on disk
+/// first: so the first start (and the first one with ad blocking or the DPI route) went nowhere for as long as
+/// GitHub took to answer, while the app already said "connected". In place of each of our sets that is missing,
+/// a placeholder dated long ago: the core reads it at once and fetches the real list in the background. A
+/// profile's own sets are left as their author made them. Returns the sets it put in place.
+pub fn seed_rule_sets(home: &Path, config: &Path) -> Vec<String> {
+    let root: serde_yaml::Value = match std::fs::read_to_string(config).map(|t| serde_yaml::from_str(&t)) {
+        Ok(Ok(v)) => v,
+        _ => return Vec::new(),
+    };
+    let Some(sets) = root.get("rule-providers").and_then(serde_yaml::Value::as_mapping) else { return Vec::new() };
+    let mut seeded = Vec::new();
+    for (name, set) in sets {
+        let Some(name) = name.as_str().filter(|n| n.starts_with("kometfy-") && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) else {
+            continue;
+        };
+        let field = |k: &str| set.get(k).and_then(serde_yaml::Value::as_str);
+        let ours = (field("type"), field("behavior"), field("format")) == (Some("http"), Some("domain"), Some("mrs"));
+        if !ours || field("path") != Some(format!("./ruleset/{name}.mrs").as_str()) {
+            continue;
+        }
+        let file = home.join("ruleset").join(format!("{name}.mrs"));
+        if file.exists() {
+            continue;
+        }
+        let part = file.with_extension("seed");
+        let put = || -> std::io::Result<()> {
+            std::fs::create_dir_all(home.join("ruleset"))?;
+            std::fs::write(&part, PLACEHOLDER_MRS)?;
+            // older than any interval: the core refreshes it right away, in the background
+            std::fs::File::options().write(true).open(&part)?.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(86_400))?;
+            std::fs::rename(&part, &file)
+        };
+        match put() {
+            Ok(()) => seeded.push(name.to_string()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&part);
+                tracing::warn!("rule set {name}: no placeholder ({e})");
+            }
+        }
+    }
+    seeded
+}
+
 /// Pull the human part out of mihomo's logfmt lines.
 pub fn summarize_error(text: &str) -> String {
     let lines: Vec<&str> = text
@@ -600,10 +670,25 @@ pub fn summarize_error(text: &str) -> String {
         .or_else(|| lines.last())
         .copied()
         .unwrap_or("core rejected the config");
-    match pick.find("msg=\"") {
-        Some(i) => pick[i + 5..].trim_end_matches('"').replace("\\\"", "\""),
-        None => pick.to_string(),
+    msg_part(pick)
+}
+
+fn msg_part(line: &str) -> String {
+    match line.find("msg=\"") {
+        Some(i) => line[i + 5..].trim_end_matches('"').replace("\\\"", "\""),
+        None => line.to_string(),
     }
+}
+
+/// What a dying core writes: a Go crash, or its own fatal error.
+pub const CRASH: &[&str] = &["panic: ", "fatal error: ", "level=fatal"];
+/// What it writes when the tunnel's adapter does not come up.
+pub const TUN_ERROR: &[&str] = &["TUN listening error"];
+
+/// The newest line of the log with one of `marks`. The last line of a working core is only its latest connection:
+/// it says nothing about a failure, and it names sites and servers.
+pub fn line_with(log: &str, marks: &[&str]) -> Option<String> {
+    log.lines().rev().map(str::trim).find(|l| marks.iter().any(|m| l.contains(m))).map(msg_part)
 }
 
 /// Why the core's controller did not come up in time, from its last lines: its own error if it logged one; that it
@@ -684,6 +769,38 @@ time=\"x\" level=info msg=\"Start initial provider whitelist\"";
     }
 
     #[test]
+    #[cfg(any(unix, windows))]
+    fn a_core_that_ended_by_itself_leaves_its_exit_status() {
+        #[cfg(unix)]
+        let mut command = { let mut c = Command::new("/bin/sh"); c.args(["-c", "exit 2"]); c };
+        #[cfg(windows)]
+        let mut command = { let mut c = Command::new("cmd.exe"); c.args(["/C", "exit 2"]); c };
+        let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        child.wait().unwrap();
+        let core = Core::default();
+        assert_eq!(core.last_exit(), "");
+        let pid = child.id();
+        *core.inner.lock().unwrap() = Some(Running {
+            child, pid, identity: CoreIdentity(Arc::new(())),
+            #[cfg(windows)]
+            _job: None,
+        });
+        assert_eq!(core.pid(), None);
+        assert!(core.last_exit().ends_with(": 2"), "{}", core.last_exit());
+    }
+
+    #[test]
+    fn a_crash_is_found_behind_the_lines_after_it() {
+        let log = "time=\"x\" level=info msg=\"[TCP] mihomo --> a.example:443 match Match using PROXY[My server]\"\n\
+                   panic: runtime error: index out of range [3]\n\ngoroutine 41 [running]:\nmain.main()";
+        assert_eq!(line_with(log, CRASH).as_deref(), Some("panic: runtime error: index out of range [3]"));
+        let busy = "time=\"x\" level=error msg=\"Start TUN listening error: configure tun interface: Access is denied.\"\n\
+                    time=\"x\" level=info msg=\"[UDP] mihomo --> 8.8.8.8:53 doesn't match any rule using DIRECT\"";
+        assert_eq!(line_with(busy, TUN_ERROR).as_deref(), Some("Start TUN listening error: configure tun interface: Access is denied."));
+        assert_eq!(line_with(busy, CRASH), None, "a connection is not a reason");
+    }
+
+    #[test]
     fn error_summary_extracts_msg() {
         let t = "time=\"2026\" level=info msg=\"start\"\ntime=\"2026\" level=error msg=\"proxy 0: unsupported\"\n";
         assert_eq!(summarize_error(t), "proxy 0: unsupported");
@@ -709,5 +826,39 @@ time=\"x\" level=info msg=\"Start initial provider whitelist\"";
         let err = run_with_timeout(cmd, Duration::from_millis(150)).unwrap_err().to_string();
         assert!(err.contains("timed out"), "unexpected error: {err}");
         assert!(started.elapsed() < Duration::from_secs(3), "took too long: {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn missing_rule_sets_of_ours_get_a_placeholder_and_nothing_else_is_touched() {
+        let home = std::env::temp_dir().join(format!("prism-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("ruleset")).unwrap();
+        std::fs::write(home.join("ruleset/kometfy-have.mrs"), b"real list").unwrap();
+        let set = |name: &str, path: &str| format!("  {name}:\n    type: http\n    behavior: domain\n    format: mrs\n    url: https://example.com/x.mrs\n    path: {path}\n    interval: 86400\n");
+        let yaml = [
+            "rule-providers:\n".to_string(),
+            set("kometfy-ru-direct", "./ruleset/kometfy-ru-direct.mrs"),
+            set("kometfy-have", "./ruleset/kometfy-have.mrs"),
+            set("their-list", "./ruleset/their-list.mrs"),
+            set("kometfy-evil", "../../outside.mrs"),
+            "  kometfy-ipcidr:\n    type: http\n    behavior: ipcidr\n    format: mrs\n    path: ./ruleset/kometfy-ipcidr.mrs\n".to_string(),
+        ]
+        .concat();
+        let cfg = home.join("config.yaml");
+        std::fs::write(&cfg, yaml).unwrap();
+
+        assert_eq!(seed_rule_sets(&home, &cfg), ["kometfy-ru-direct"]);
+        let seeded = home.join("ruleset/kometfy-ru-direct.mrs");
+        assert_eq!(std::fs::read(&seeded).unwrap(), PLACEHOLDER_MRS);
+        let age = seeded.metadata().unwrap().modified().unwrap().elapsed().unwrap();
+        assert!(age > Duration::from_secs(365 * 86_400), "dated long ago so the core refreshes it: {age:?}");
+        assert_eq!(std::fs::read(home.join("ruleset/kometfy-have.mrs")).unwrap(), b"real list");
+        for absent in ["ruleset/their-list.mrs", "ruleset/kometfy-ipcidr.mrs", "ruleset/kometfy-evil.mrs"] {
+            assert!(!home.join(absent).exists(), "{absent}");
+        }
+        assert!(std::fs::read_dir(home.join("ruleset")).unwrap().all(|e| e.unwrap().path().extension().is_some_and(|x| x == "mrs")));
+        assert!(seed_rule_sets(&home, &cfg).is_empty(), "a second start finds them on disk");
+        assert!(seed_rule_sets(&home, &home.join("missing.yaml")).is_empty());
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

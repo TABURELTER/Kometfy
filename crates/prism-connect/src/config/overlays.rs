@@ -413,7 +413,7 @@ pub const GAME_SITES: [&str; 8] = [
 /// subnet, an Akamai edge with it, and the icon loaded in 0.17 s. Only the name is resolved this way: Roblox's
 /// traffic keeps its route (through the VPN where the mode sends it there).
 pub(super) const ROBLOX_CDN: &str = "+.rbxcdn.com";
-pub(super) const ROBLOX_DNS: &str = "https://dns.google/dns-query#ecs=95.216.0.0/24&ecs-override=true";
+pub(super) const ROBLOX_DNS: &str = "https://8.8.8.8/dns-query#ecs=95.216.0.0/24&ecs-override=true";
 
 /// The "Games" switch. Roblox's pictures get a resolver that finds them ([`ROBLOX_CDN`]). With the gaming DNS from the
 /// app build (`servers`), Supercell's games ask it for their names and their traffic goes direct (past a VPN, for
@@ -589,10 +589,6 @@ pub fn with_telegram_web_fallback(yaml: &str, tunnel_group: &str) -> Result<Stri
     Ok(serde_yaml::to_string(&root)?)
 }
 
-/// Inject a loopback SOCKS5 listener bound to the active WARP upstream (`AUTO` or single WARP proxy)
-/// (`upstream_port`) and a `WARP-LIMITED` outbound pointing to our local Tokio token-bucket relay
-/// (`relay_port`) so `Manager` can seamlessly throttle WARP traffic after the daily quota expires
-/// without dropping the tunnel.
 /// Route UDP endpoint probes from Kometfy's own binary directly to the ISP so background
 /// WarpScout scanning measures true ISP reachability/RTT even while desktop TUN is active
 /// (and never feeds probe bytes back into the WARP tunnel or quota counter).
@@ -621,6 +617,10 @@ pub fn with_warp_probe_bypass(yaml: &str) -> Result<String> {
     Ok(serde_yaml::to_string(&root)?)
 }
 
+/// Inject a loopback SOCKS5 listener bound to the active WARP upstream (`AUTO` or single WARP proxy)
+/// (`upstream_port`) and a `WARP-LIMITED` outbound pointing to our local Tokio token-bucket relay
+/// (`relay_port`) so `Manager` can seamlessly throttle WARP traffic after the daily quota expires
+/// without dropping the tunnel.
 pub fn with_warp_throttle(yaml: &str, upstream_port: u16, relay_port: u16) -> Result<String> {
     let mut root: Mapping = serde_yaml::from_str(yaml)?;
     let upstream_target = root

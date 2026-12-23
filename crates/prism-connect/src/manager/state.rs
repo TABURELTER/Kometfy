@@ -91,6 +91,7 @@ impl Manager {
         let xray = XrayInfo {
             installed: xray_bin.is_some(),
             fragment_mask: xray_conf::core_has_fragment_mask(xray_version.as_deref()),
+            outdated: xray::is_outdated(xray_version.as_deref()),
             version: xray_version,
             path: xray_bin.as_ref().map(|b| b.display().to_string()),
             running: self.xray.pid().is_some(),
@@ -102,6 +103,7 @@ impl Manager {
             issue: (settings.xray.mode != XrayMode::Off).then(|| self.xray_issue.lock().unwrap().clone()).flatten(),
             kinds: info.xray_kinds.clone(),
             skipped: info.xray_skipped.clone(),
+            blocked: info.xray_blocked,
         };
         let tg_stale = self.tg.lock().unwrap().as_ref().map(|b| b.stale_link());
         AppState {
@@ -292,6 +294,11 @@ impl Manager {
     /// Facts for a bug report: versions, settings without secrets, statistics and the tails of
     /// the logs, scrubbed of addresses and names. Saved to a file; the app sends it nowhere.
     pub fn diagnostic_report(&self) -> Result<diagnostics::Report> {
+        self.diagnostic_report_for(diagnostics::EXPORTED)
+    }
+
+    /// The same report, with `notice` telling in its header where it goes.
+    pub(super) fn diagnostic_report_for(&self, notice: &str) -> Result<diagnostics::Report> {
         let st = self.state();
         let s = &st.settings;
         let yn = |b: bool| if b { "yes" } else { "no" };
@@ -314,7 +321,7 @@ impl Manager {
             st.xray.issue.as_deref().map(|i| format!("\nXray issue: {}", diagnostics::scrub(i))).unwrap_or_default()
         );
         let settings = format!(
-            "Capture: {:?}, mode: {}\nPorts: mixed {}, controller {}\nOther devices may connect: {}, IPv6: {}\nTUN: stack {}, MTU {}, auto-route {}, strict route {}, DNS hijack {}\nDNS: {}, overrides the profile: {}\nXray: {:?}, DPI bypass: {} (follows the subscription: {})\nAuto-connect: {}, core starts with the app: {}, close to tray: {}\nIP check: {}, update check: {}, device id sent: {}, local statistics: {}\nOwn rules: {} ({} with problems), chains: {} ({} broken)",
+            "Capture: {:?}, mode: {}\nPorts: mixed {}, controller {}\nOther devices may connect: {}, IPv6: {}\nTUN: stack {}, MTU {}, auto-route {}, strict route {}, DNS hijack {}\nDNS: {}, overrides the profile: {}\nXray: {:?}, DPI bypass: {} (follows the subscription: {}), TLS fingerprint: {:?}\nAuto-connect: {}, core starts with the app: {}, close to tray: {}\nIP check: {}, update check: {}, device id sent: {}, local statistics: {}\nOwn rules: {} ({} with problems), chains: {} ({} broken)",
             s.method,
             s.mode.as_str(),
             s.mixed_port,
@@ -331,6 +338,7 @@ impl Manager {
             s.xray.mode,
             yn(s.dpi.enabled),
             yn(s.dpi.follow_subscription),
+            s.tls_fingerprint,
             yn(s.auto_connect),
             yn(s.auto_start_core),
             yn(s.close_to_tray),
@@ -382,7 +390,7 @@ impl Manager {
             ("Frequent errors and warnings (the error journal)", crate::journal::report(30)),
             ("App log (last 150 lines)", diagnostics::scrub(&app_log)),
         ];
-        let text = diagnostics::assemble(&sections);
+        let text = diagnostics::assemble(&sections, notice);
         let path = diagnostics::save(&self.paths.root.join("diagnostics"), &text)?;
         Ok(diagnostics::Report { path: path.display().to_string(), text })
     }
@@ -410,8 +418,16 @@ impl Manager {
         if !self.running() {
             return Err(Error::msg("core is not running"));
         }
+        // the slowed-down WARP is left when the quota says so, not by picking a server
+        if method == "PUT" && route == "/proxies/PROXY" && self.active_warp_running() && self.warp_quota().throttled {
+            return Err(Error::msg("WARP замедлен до обновления дневного лимита"));
+        }
         let ctl = self.controller();
-        let res = ctl.request(&method, path, body).await?;
+        let slot = if method == "GET" && route.ends_with("/delay") { self.warp_slot_delay(path).await } else { None };
+        let mut res = ctl.request(&method, slot.as_deref().unwrap_or(path), body).await?;
+        if method == "GET" && route == "/proxies" {
+            self.show_warp_slots(&mut res).await;
+        }
         // Switching a proxy node in a selector group closes stale active connections immediately
         // (FlClash / Clash Verge Rev auto-close behavior) so open streams move to the new server.
         if method == "PUT" && route.starts_with("/proxies/") {
@@ -430,9 +446,15 @@ impl Manager {
         } else {
             b.no_proxy()
         };
-        let v: Value = b.build()?.get("https://ipwho.is/").send().await?.json().await?;
-        if v.get("success").and_then(Value::as_bool) == Some(false) {
-            return Err(Error::msg("IP lookup service refused the request"));
+        let http = b.build()?;
+        let v: Value = match http.get("https://ipwho.is/").send().await {
+            Ok(r) => r.json().await.unwrap_or_default(),
+            Err(_) => Value::Null,
+        };
+        if v.get("ip").is_none() {
+            // it turns away addresses many people share, and those of WARP are such
+            let trace = http.get("https://www.cloudflare.com/cdn-cgi/trace").send().await?.text().await?;
+            return super::helpers::trace_ip(&trace).ok_or_else(|| Error::msg("IP lookup service refused the request"));
         }
         let g = |p: &str| v.pointer(p).cloned().unwrap_or(Value::Null);
         Ok(json!({

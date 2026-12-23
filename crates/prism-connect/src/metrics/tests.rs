@@ -180,6 +180,7 @@
         assert_eq!(classify(Stage::Start, &msg("dial tcp 1.2.3.4:443: i/o timeout")), Fail::Network);
         assert_eq!(classify(Stage::Start, &msg("the profile has no servers")), Fail::Subscription);
         assert_eq!(classify(Stage::Capture, &msg("TUN adapter 'PrismRoute' did not start.")), Fail::Core);
+        assert_eq!(classify(Stage::Capture, &msg(crate::manager::NO_NETWORK)), Fail::Network);
         assert_eq!(classify(Stage::Capture, &msg("could not write the registry")), Fail::App);
         assert_eq!(classify(Stage::Subscription, &msg("error sending request: dns error")), Fail::Network);
         assert_eq!(classify(Stage::Subscription, &msg("HTTP 403: device limit reached")), Fail::Subscription);

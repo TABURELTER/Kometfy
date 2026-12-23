@@ -99,6 +99,15 @@
         assert!(bind_macos_tun_outbound(provider, "en0").is_err());
         let empty_provider = "tun: {enable: true}\nproxy-providers: {}\n";
         assert!(bind_macos_tun_outbound(empty_provider, "en0").is_ok());
+        // the files the app itself writes for WARP, and nothing that only looks like them
+        let own = |id: &str, kind: &str, path: &str| {
+            bind_macos_tun_outbound(&format!("tun: {{enable: true}}\nproxy-providers: {{{id}: {{type: {kind}, path: {path}}}}}\n"), "en0").is_ok()
+        };
+        assert!(own("kometfy-warp-1", "file", "./kometfy-warp-1.yaml"));
+        assert!(!own("kometfy-warp-1", "http", "./kometfy-warp-1.yaml"));
+        assert!(!own("kometfy-warp-1", "file", "./other.yaml"));
+        assert!(!own("kometfy-warp-x", "file", "./kometfy-warp-x.yaml"));
+        assert!(!own("mine", "file", "./mine.yaml"));
     }
 
     #[test]
@@ -248,6 +257,7 @@ tun: {enable: true, device: Evil}
             name: "Duo".into(),
             hops: vec!["A".into(), "B".into()],
             profile: None,
+            ..Default::default()
         };
         let b = build(Some(PROFILE), None, &settings(), &[c], false).unwrap();
         assert_eq!(b.info.main_groups, vec!["PROXY".to_string()]);
@@ -332,6 +342,7 @@ tun: {enable: true, device: Evil}
             name: "Duo".into(),
             hops: vec!["A".into(), "B".into()],
             profile: None,
+            ..Default::default()
         };
         let rules = vec![user("DOMAIN-SUFFIX", "claude.ai", "@chain:c1")];
         let b = build_with_rules(Some(PROFILE), None, &settings(), &[c], &rules, false).unwrap();
@@ -366,7 +377,7 @@ rules:
 
     #[test]
     fn xray_takes_servers_and_its_own_traffic_stays_direct() {
-        let b = build_all(Some(XRAY_PROFILE), None, &settings(), &[], &[], false, Some(&xray_run())).unwrap();
+        let b = build_all(Some(XRAY_PROFILE), None, &settings(), &[], &[], false, Some(&xray_run()), None).unwrap();
         let x = b.xray.as_ref().expect("one server goes to Xray");
         assert_eq!(x.nodes, 1);
         assert!(x.json.contains("\"vless\""));
@@ -381,7 +392,7 @@ rules:
         assert_eq!(v.get("port").and_then(Value::as_u64), Some(41000));
         assert_eq!(str_of(proxies[1].as_mapping().unwrap(), "server"), Some("2.2.2.2"));
         // without the helper nothing changes
-        let plain = build_all(Some(XRAY_PROFILE), None, &settings(), &[], &[], false, None).unwrap();
+        let plain = build_all(Some(XRAY_PROFILE), None, &settings(), &[], &[], false, None, None).unwrap();
         assert!(plain.xray.is_none());
         assert_eq!(plain.info.injected_rules, GAME_PROCESSES.len() + LAN_RULES.len());
     }
@@ -393,8 +404,9 @@ rules:
             name: "Duo".into(),
             hops: vec!["V".into(), "A".into()],
             profile: None,
+            ..Default::default()
         };
-        let b = build_all(Some(XRAY_PROFILE), None, &settings(), &[c], &[], false, Some(&xray_run())).unwrap();
+        let b = build_all(Some(XRAY_PROFILE), None, &settings(), &[c], &[], false, Some(&xray_run()), None).unwrap();
         assert_eq!(b.xray.as_ref().map(|x| x.nodes), Some(1));
         let m = parse(&b);
         let exit = m
@@ -407,6 +419,63 @@ rules:
             .unwrap();
         assert_eq!(str_of(exit, "dialer-proxy"), Some("V"), "mihomo reaches A through the Xray-backed V");
         assert_eq!(str_of(exit, "server"), Some("2.2.2.2"));
+    }
+
+    #[test]
+    fn reality_servers_keep_the_post_quantum_key_share() {
+        let link = "vless://11111111-2222-3333-4444-555555555555@r.example.com:443?encryption=none&security=reality&sni=www.example.com&fp=chrome&pbk=PUB&sid=ab&type=tcp#R";
+        let yaml = subscription::normalize(link).unwrap().yaml;
+        let opts = |yaml: &str, name: &str| {
+            let m = parse(&build(Some(yaml), None, &settings(), &[], false).unwrap());
+            let p = m.get("proxies").and_then(Value::as_sequence).unwrap().iter().filter_map(Value::as_mapping).find(|p| str_of(p, "name") == Some(name)).unwrap().clone();
+            p.get("reality-opts").and_then(|r| r.get("support-x25519mlkem768")).and_then(Value::as_bool)
+        };
+        assert_eq!(opts(&yaml, "R"), Some(true));
+        let own = yaml.replace("short-id: ab", "short-id: ab\n    support-x25519mlkem768: false");
+        assert_eq!(opts(&own, "R"), Some(false), "the profile's own word wins");
+        assert_eq!(opts(PROFILE, "A"), None);
+    }
+
+    #[test]
+    fn tls_compatibility_mode_turns_browsers_into_firefox_in_both_cores() {
+        let yaml = "proxies:
+  - {name: R, type: vless, server: r.example.com, port: 443, uuid: 11111111-2222-3333-4444-555555555555, tls: true, servername: www.example.com, client-fingerprint: chrome, reality-opts: {public-key: PUB, short-id: ab}}
+  - {name: Bare, type: vless, server: b.example.com, port: 443, uuid: 11111111-2222-3333-4444-555555555555, tls: true, servername: www.example.com, reality-opts: {public-key: PUB}}
+  - {name: Ios, type: trojan, server: t.example.com, port: 443, password: pw, sni: t.example.com, client-fingerprint: iOS}
+  - {name: Plain, type: trojan, server: p.example.com, port: 443, password: pw, sni: p.example.com}
+  - {name: Rand, type: vmess, server: v.example.com, port: 443, uuid: 11111111-2222-3333-4444-555555555555, alterId: 0, cipher: auto, tls: true, client-fingerprint: random}
+proxy-groups:
+  - {name: PROXY, type: select, proxies: [R, Bare, Ios, Plain, Rand]}
+";
+        let mut s = settings();
+        s.tls_fingerprint = crate::settings::TlsFingerprint::Firefox;
+        let fps = |b: &Built| -> String {
+            let m = parse(b);
+            m.get("proxies").and_then(Value::as_sequence).unwrap().iter().filter_map(Value::as_mapping)
+                .map(|p| format!("{}: {}", str_of(p, "name").unwrap(), str_of(p, "client-fingerprint").unwrap_or("-")))
+                .collect::<Vec<_>>().join("\n")
+        };
+        let off = build(Some(yaml), None, &settings(), &[], false).unwrap();
+        assert_eq!(fps(&off), "R: chrome\nBare: -\nIos: iOS\nPlain: -\nRand: random");
+        let on = build(Some(yaml), None, &s, &[], false).unwrap();
+        insta::assert_snapshot!("tls_firefox_mihomo", fps(&on));
+        // Xray gets the same: its Reality and TLS settings carry the fingerprint mihomo had
+        let x = build_all(Some(yaml), None, &s, &[], &[], false, Some(&xray_run()), None).unwrap().xray.unwrap();
+        let c: serde_json::Value = serde_json::from_str(&x.json).unwrap();
+        let shown: Vec<String> = c["outbounds"].as_array().unwrap().iter().filter(|o| o.get("streamSettings").is_some())
+            .map(|o| { let st = &o["streamSettings"]; st["realitySettings"]["fingerprint"].as_str().or(st["tlsSettings"]["fingerprint"].as_str()).unwrap_or("-").to_string() })
+            .collect();
+        insta::assert_snapshot!("tls_firefox_xray", shown.join("\n"));
+    }
+
+    #[test]
+    fn an_xray_only_server_is_switched_off_without_xray() {
+        let yaml = XRAY_PROFILE.replace("servername: v.example.com}", "servername: v.example.com, xray-finalmask: {tcp: [{type: sudoku}]}}");
+        let b = build(Some(&yaml), None, &settings(), &[], false).unwrap();
+        assert_eq!((b.info.xray_blocked, b.info.xray_skipped.clone()), (1, vec!["V: works only through the Xray core".to_string()]));
+        assert!(b.yaml.contains("type: reject") && !b.yaml.contains("v.example.com"));
+        let b = build_all(Some(&yaml), None, &settings(), &[], &[], false, Some(&xray_run()), None).unwrap();
+        assert_eq!((b.info.xray_blocked, b.xray.as_ref().map(|x| x.nodes)), (0, Some(1)));
     }
 
     #[test]
@@ -473,6 +542,21 @@ rules:
         let dns2 = m2.get("dns").and_then(Value::as_mapping).unwrap();
         assert!(dns2.get("nameserver").and_then(Value::as_sequence).is_some_and(|s| !s.is_empty()));
         assert!(dns2.get("default-nameserver").and_then(Value::as_sequence).is_some_and(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn plain_dns_answers_only_when_no_encrypted_resolver_found_an_address() {
+        let m = parse(&build(None, None, &settings(), &[], false).unwrap());
+        let dns = m.get("dns").and_then(Value::as_mapping).unwrap();
+        let list = |key: &str| -> Vec<String> {
+            dns.get(key).and_then(Value::as_sequence).unwrap().iter().filter_map(Value::as_str).map(String::from).collect()
+        };
+        // mihomo asks every nameserver at once and takes the first answer, a forged "no such site" too
+        assert!(list("nameserver").iter().all(|s| s.starts_with("https://")), "{:?}", list("nameserver"));
+        assert_eq!(list("fallback"), ["77.88.8.8", "8.8.8.8", "1.1.1.1"]);
+        assert_eq!(dns.get("fallback-filter").and_then(|f| f.get("geoip")).and_then(Value::as_bool), Some(false));
+        assert!(!dns.contains_key("fallback-lazy-query"));
+        assert!(!dns.contains_key("proxy-server-nameserver"), "servers' names get the same fallback");
     }
 
     #[test]
@@ -603,4 +687,39 @@ proxies:
         assert_eq!(rules.iter().filter(|r| **r == tme).count(), 1);
         assert!(at(LAN_RULES.last().copied().unwrap_or("IP-CIDR6,fe80::/10,DIRECT,no-resolve")) < at(&tme));
         assert!(at(&tme) < at("MATCH,PROXY"));
+    }
+
+    #[test]
+    fn a_vpn_profile_with_no_server_left_pauses_instead_of_going_direct() {
+        let s = Settings::default();
+        let empty = "proxies: []\nproxy-groups: []\nrules: []\n";
+        let built = build(Some(empty), Some("sub-1"), &s, &[], false).unwrap();
+        assert!(built.info.paused);
+        let root: Mapping = serde_yaml::from_str(&built.yaml).unwrap();
+        let rules: Vec<&str> = root["rules"].as_sequence().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(rules.last(), Some(&"MATCH,REJECT"));
+        assert!(!rules.contains(&"MATCH,DIRECT"));
+        // the app itself still reaches the subscription to update it
+        assert!(rules.contains(&"PROCESS-NAME,Kometfy.exe,DIRECT"));
+        // with no profile chosen (the free mode) nothing is held back
+        let free = build(None, None, &s, &[], false).unwrap();
+        assert!(!free.info.paused);
+        assert!(free.yaml.contains("MATCH,DIRECT"));
+    }
+
+    #[test]
+    fn a_vanished_server_falls_back_to_another_server_not_direct() {
+        let s = Settings::default();
+        let yaml = "proxies:\n  - {name: A, type: socks5, server: 198.51.100.1, port: 1080}\n  - {name: B, type: socks5, server: 198.51.100.2, port: 1080}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [DIRECT, A, B]}\n  - {name: Only, type: select, proxies: [DIRECT, REJECT]}\nrules:\n  - MATCH,PROXY\n";
+        let built = build(Some(yaml), Some("sub-1"), &s, &[], false).unwrap();
+        assert!(!built.info.paused);
+        let root: Mapping = serde_yaml::from_str(&built.yaml).unwrap();
+        let members = |name: &str| -> Vec<String> {
+            root["proxy-groups"].as_sequence().unwrap().iter().find(|g| g["name"].as_str() == Some(name)).unwrap()["proxies"]
+                .as_sequence().unwrap().iter().filter_map(|v| v.as_str().map(String::from)).collect()
+        };
+        assert_eq!(members("PROXY").first().map(String::as_str), Some("A"));
+        assert_eq!(members("PROXY").last().map(String::as_str), Some("DIRECT"));
+        // a selector of nothing but DIRECT and REJECT is the provider's own choice: left alone
+        assert_eq!(members("Only"), ["DIRECT", "REJECT"]);
     }

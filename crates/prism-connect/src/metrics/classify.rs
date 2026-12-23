@@ -88,6 +88,7 @@ fn classify_text(stage: Stage, text: &str) -> Fail {
         "tls handshake",
         "certificate",
         "connection closed",
+        "no network connection",
     ]) {
         return Fail::Network;
     }

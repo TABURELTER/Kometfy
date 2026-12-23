@@ -1,0 +1,9 @@
+---
+source: crates/prism-connect/src/config/tests.rs
+expression: "shown.join(\"\\n\")"
+---
+firefox
+firefox
+firefox
+-
+random

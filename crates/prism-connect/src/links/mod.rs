@@ -3,10 +3,12 @@
 
 mod protocols;
 mod wireguard;
+mod xray_json;
 #[cfg(test)]
 mod tests;
 
 pub use wireguard::{looks_like_wireguard, parse_wireguard};
+pub use xray_json::{parse_xray_json, FRONT};
 
 use std::collections::{HashMap, HashSet};
 
@@ -124,6 +126,23 @@ pub(super) fn apply_tls(m: &mut Mapping, q: &Q, sni_key: &str, default_sni: &str
     }
 }
 
+/// A JSON object carried in a link (`fm`, `xdriveSettings` of Xray and 3x-ui), as a profile value.
+fn json_param(raw: &str, what: &str) -> Result<Value, String> {
+    let j: serde_json::Value = serde_json::from_str(raw).map_err(|e| format!("bad {what}: {e}"))?;
+    if !j.is_object() {
+        return Err(format!("bad {what}: not an object"));
+    }
+    serde_yaml::to_value(j).map_err(|e| format!("bad {what}: {e}"))
+}
+
+/// `fm`: the server's FinalMask (Xray's JSON); only Xray can dial such a server.
+pub(super) fn apply_finalmask(m: &mut Mapping, q: &Q) -> Result<(), String> {
+    if let Some(fm) = opt(q, "fm") {
+        put(m, crate::xray_conf::FINALMASK, json_param(fm, "fm")?);
+    }
+    Ok(())
+}
+
 pub(super) fn apply_transport(m: &mut Mapping, net: &str, q: &Q) -> Result<(), String> {
     let net = net.to_lowercase();
     match net.as_str() {
@@ -183,6 +202,12 @@ pub(super) fn apply_transport(m: &mut Mapping, net: &str, q: &Q) -> Result<(), S
                 put(&mut o, "mode", mode);
             }
             put(m, "xhttp-opts", o);
+        }
+        // no panel writes XDRIVE into links yet: this takes Xray's own `xdriveSettings` JSON
+        "xdrive" => {
+            put(m, "network", "xdrive");
+            let raw = opt(q, "xdrivesettings").ok_or("xdrive link without xdriveSettings")?;
+            put(m, "xdrive-opts", json_param(raw, "xdriveSettings")?);
         }
         other => return Err(format!("unsupported transport '{other}'")),
     }

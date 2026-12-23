@@ -69,6 +69,9 @@ use types::{LOG_RING, SIDE_BY_SIDE, XrayRunning};
 #[cfg(windows)]
 use types::CONFLICT_PROCESSES;
 
+/// The system proxy cannot take effect: the device is on no network (macOS).
+pub const NO_NETWORK: &str = "no network connection: the system proxy takes effect only on a live network";
+
 /// Host callback used to push events (`state`, `traffic`, `core-logs`) to the UI.
 pub type Emitter = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
@@ -100,10 +103,16 @@ pub struct Manager {
     warp_last_scan_at: Mutex<Option<Instant>>,
     /// Currently active auto/manual WARP profile protocol (`Awg` / `Masque` / `Wg` / `WarpInWarp`).
     warp_active_mode: Mutex<crate::warp::WarpProfileMode>,
-    /// True when the user explicitly pinned a PRO exit endpoint (pauses auto-reordering of endpoints).
+    /// The endpoint the user pinned: used whenever it works.
     warp_pinned_endpoint: Mutex<Option<String>>,
+    /// The protocol the user asked for by name: used whenever it works.
+    warp_wish: Mutex<Option<crate::warp::WarpProfileMode>>,
+    /// Which AmneziaWG disguise a replaced WARP node takes next.
+    warp_disguise: std::sync::atomic::AtomicUsize,
     /// True while background WARP pre-warm or live route optimization is running.
     warp_optimizing: AtomicBool,
+    /// The network changed: the WARP optimizer checks the tunnel again at once and forgets what was dead before.
+    warp_net_changed: AtomicBool,
     /// Persistent local daily quota tracker (`500 MB/day` default) for built-in WARP profiles.
     warp_quota: Arc<crate::warp::WarpQuotaTracker>,
     /// Running loopback token-bucket relay for soft-throttled WARP mode.
@@ -265,7 +274,10 @@ impl Manager {
             warp_last_scan_at: Mutex::new(None),
             warp_active_mode: Mutex::new(crate::warp::WarpProfileMode::Awg),
             warp_pinned_endpoint: Mutex::new(None),
+            warp_wish: Mutex::new(None),
+            warp_disguise: std::sync::atomic::AtomicUsize::new(0),
             warp_optimizing: AtomicBool::new(false),
+            warp_net_changed: AtomicBool::new(false),
             warp_quota,
             warp_throttle: Mutex::new(None),
             warp_route_throttled: AtomicBool::new(false),
@@ -453,6 +465,14 @@ impl Manager {
         *self.last_error_code.lock().unwrap() = e.code();
     }
 
+    /// A VPN profile without servers runs paused: the person is told instead of being sent out directly.
+    pub(super) fn note_paused(&self) {
+        if self.build_info.lock().unwrap().paused {
+            warn!("{}", config::PAUSED_NO_SERVERS);
+            self.set_error(config::PAUSED_NO_SERVERS);
+        }
+    }
+
     pub(super) fn clear_last_error(&self) {
         *self.last_error.lock().unwrap() = None;
         *self.last_error_code.lock().unwrap() = None;
@@ -568,9 +588,7 @@ impl Manager {
                 warn!("telegram bridge: {e}");
             }
         }
-        // the free mode was chosen on purpose: do not bring the VPN up behind the user's back
-        let auto = s.auto_connect && (s.app_mode != crate::settings::AppMode::FreeAntiDpi || s.adblock || s.ai_access || s.games_dns);
-        let result = if connect_now || auto {
+        let result = if connect_now || helpers::connects_on_start(&s) {
             self.connect().await
         } else if s.auto_start_core && self.resolve_core().is_ok() {
             self.start_core().await
@@ -833,9 +851,7 @@ impl Manager {
                     let _ = self.restart_locked().await;
                 }
             }
-            if settings.connected && self.active_warp_running() {
-                self.spawn_warp_post_switch_check();
-            }
+            self.warp_net_changed.store(true, SeqCst);
             self.clear_last_error();
         } else if settings.connected && !self.net_recovery_blocked() && self.consume_core_revival_budget() {
             if let Err(e) = self.connect_locked().await {
@@ -897,9 +913,12 @@ impl Manager {
         let was_expected = if !running { self.expected_running.swap(false, SeqCst) } else { false };
         if !running && !was_expected && !orphaned_proxy { return; }
         let was_connected = self.settings().connected;
-        let tail = self.log_tail(6);
+        let exit = self.core.last_exit();
+        let crash = mihomo::line_with(&self.log_tail(LOG_RING), mihomo::CRASH).unwrap_or_default();
+        let msg = format!("Core stopped unexpectedly ({exit}). {crash}").trim_end().to_string();
         if !running {
-            warn!("core exited unexpectedly\n{tail}");
+            warn!("core exited unexpectedly ({exit}) {crash}");
+            warn!("the core's last lines:\n{}", self.log_tail(6));
             self.metrics.count(&format!("{}.mihomo", metrics::name::CORE_EXIT));
             self.metrics.event("core_exit", "mihomo");
             self.abort_streams();
@@ -916,17 +935,23 @@ impl Manager {
         let can_revive = !running
             && was_expected
             && !orphaned_proxy
-            && was_connected
             && restore.is_ok()
             && !self.net_recovery_blocked()
             && self.consume_core_revival_budget();
         if can_revive {
-            info!("core exited unexpectedly while connected; attempting seamless reconnect");
-            if let Err(e) = self.connect_locked().await {
-                warn!("automatic core reconnect failed: {e}");
+            info!("core exited unexpectedly; starting it again (connected: {was_connected})");
+            // without a connection the core only keeps the servers visible: it comes back the same way, quietly
+            let again = if was_connected { self.connect_locked().await } else { self.start_core_locked().await };
+            if let Err(e) = again {
+                warn!("automatic core restart failed: {e}");
                 self.resume_zapret_locked().await;
                 self.set_err(&e);
+                self.report_incident("core_exit", "core.exit", "fatal", &format!("{msg} It did not start again: {e}"));
             } else {
+                // a phone's system kills background processes as it likes: that is no fault to look into
+                if !exit.contains("SIGKILL") {
+                    self.report_incident("core_exit", "core.exit", "warn", &format!("{msg} It was started again."));
+                }
                 self.clear_last_error();
                 self.emit_state();
                 return;
@@ -948,7 +973,6 @@ impl Manager {
         } else if running {
             self.set_error("System proxy was restored because its core instance changed");
         } else if !can_revive {
-            let msg = format!("Core stopped unexpectedly. {}", mihomo::summarize_error(&tail));
             self.set_error(&msg);
             self.report_incident("core_exit", "core.exit", "fatal", &msg);
         }

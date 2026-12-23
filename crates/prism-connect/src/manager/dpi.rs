@@ -154,7 +154,12 @@ impl Manager {
         }
         let active = self.settings.read().unwrap().active_profile.clone();
         let yaml = active.as_deref().and_then(|id| self.profiles.lock().unwrap().read(id).ok());
-        let hosts = yaml.as_deref().map(config::extract_server_hosts).unwrap_or_default();
+        let mut hosts = yaml.as_deref().map(config::extract_server_hosts).unwrap_or_default();
+        // a chain that enters through WARP dials WARP's endpoints from here too
+        let warp_entry = self.chains.lock().unwrap().items().iter().any(|c| c.hops.first().is_some_and(|h| h == crate::chain::WARP_HOP));
+        if let Some(id) = warp_entry.then(|| self.warp_profile_id()).flatten() {
+            hosts.extend(self.profiles.lock().unwrap().read(&id).map(|y| config::extract_server_hosts(&y)).unwrap_or_default());
+        }
         let mut ips: Vec<std::net::IpAddr> = Vec::new();
         let mut to_resolve: Vec<String> = Vec::new();
         for h in hosts {
@@ -190,13 +195,8 @@ impl Manager {
         let r = self.set_zapret_locked(on).await;
         if let Err(ref e) = r {
             if !matches!(e, Error::NeedAdmin) {
-                let msg = e.to_string();
-                let code = if msg.to_ascii_lowercase().contains("windivert") {
-                    "zapret.windivert"
-                } else {
-                    "zapret.start"
-                };
-                self.report_incident("zapret", code, "error", &msg);
+                let (code, severity) = dpi_incident(e);
+                self.report_incident("zapret", code, severity, &e.to_string());
             }
         }
         if before != self.dpi_running() {
@@ -298,18 +298,8 @@ impl Manager {
         let r = self.zapret_find_locked().await;
         if let Err(ref e) = r {
             if !matches!(e, Error::NeedAdmin) {
-                let msg = e.to_string();
-                let low = msg.to_ascii_lowercase();
-                let code = if low.contains("windivert") {
-                    "zapret.windivert"
-                } else if msg == crate::zapret::OFFLINE {
-                    "zapret.offline"
-                } else if low.contains("strategy") || low.contains("youtube") {
-                    "zapret.no_strategy"
-                } else {
-                    "zapret.start"
-                };
-                self.report_incident("zapret", code, "warn", &msg);
+                let (code, severity) = dpi_incident(e);
+                self.report_incident("zapret", code, severity, &e.to_string());
             }
         }
         if before != self.dpi_running() {
@@ -519,7 +509,9 @@ impl Manager {
         self.sync_vpn_excludes_for_active_profile().await;
         self.stop_dpi();
         let expected_sys = dir.join("bin").join("WinDivert64.sys");
-        let _ = tokio::task::spawn_blocking(move || crate::windivert::ensure_healthy(&expected_sys)).await;
+        if let Ok(Err(stuck)) = tokio::task::spawn_blocking(move || crate::windivert::ensure_healthy(&expected_sys)).await {
+            return Err(Error::msg(stuck));
+        }
         let mut cmd = std::process::Command::new(dir.join("bin").join("winws2.exe"));
         // Run with `cwd = zapret2/` so all `@lua/...`, `@fake/...`, `lists/...` paths are pure ASCII
         // relative paths (immune to spaces/Cyrillic in `%LOCALAPPDATA%`), while Windows loads
@@ -734,6 +726,17 @@ impl Manager {
         if !userspace && !elevate::is_elevated() {
             return Err(Error::NeedAdmin);
         }
+        // a WinDivert driver stuck waiting for removal: every strategy would "start" and filter nothing, and the
+        // search would end in a wrong verdict (no internet, or the provider) instead of the real cause
+        if !userspace && self.dpi_backend().kind() == DpiBackendKind::WinWs2 {
+            let sys = self.paths.zapret2_dir().join("bin").join("WinDivert64.sys");
+            if let Ok(Err(stuck)) = tokio::task::spawn_blocking(move || crate::windivert::ensure_healthy(&sys)).await {
+                let err = Error::msg(stuck);
+                self.set_zapret_err(Some(&err));
+                self.emit_state();
+                return Err(err);
+            }
+        }
         {
             let mut f = self.zapret_find.lock().unwrap();
             if f.is_some() {
@@ -883,6 +886,80 @@ impl Manager {
         };
         self.emit_state();
         r
+    }
+
+    /// Every bypass strategy measured and none kept: how well each opens YouTube, Discord and the user's own sites
+    /// here, and how long its check took. For the auto-diagnostics and the remote benchmark test. Unlike the search
+    /// it never stops at the first good one, and the engine that ran before is put back as it was.
+    pub async fn dpi_benchmark(&self) -> Result<Vec<Value>> {
+        let _g = self.op_lock("dpi_benchmark").await;
+        if vpn_on(&self.settings()) && self.tun_on.load(SeqCst) && !cfg!(target_os = "android") {
+            return Err(Error::msg("turn the VPN TUN off first: through TUN every strategy looks like it works"));
+        }
+        if !self.dpi_installed() {
+            return Err(Error::msg("Zapret2 is not installed"));
+        }
+        let userspace = self.use_userspace_dpi();
+        if !userspace && !elevate::is_elevated() {
+            return Err(Error::NeedAdmin);
+        }
+        {
+            let mut f = self.zapret_find.lock().unwrap();
+            if f.is_some() {
+                return Err(Error::msg("a strategy is being chosen right now"));
+            }
+            *f = Some(ZapretProgress { done: 0, total: 0, name: String::new() });
+        }
+        let was_running = self.dpi_running();
+        let (saved, sites) = {
+            let s = self.settings();
+            (s.zapret.strategy, s.zapret.domains)
+        };
+        let all = self.dpi_strategies();
+        // winws2 takes the whole system's traffic: one strategy at a time; userspace engines run side by side
+        let at_once = if !userspace {
+            1
+        } else if cfg!(target_os = "android") {
+            2
+        } else {
+            SIDE_BY_SIDE
+        };
+        let mut video = None;
+        let mut out = Vec::new();
+        let mut done = 0;
+        for batch in all.chunks(at_once) {
+            let started = Instant::now();
+            let got = self.probe_batch(batch, done, all.len(), &mut video, &sites, userspace).await;
+            let ms = started.elapsed().as_millis() as u64;
+            done += batch.len();
+            for (strat, got) in batch.iter().zip(got) {
+                out.push(match got {
+                    Some(p) => json!({
+                        "strategy": strat.name,
+                        "youtube": [p.youtube, p.youtube_of],
+                        "discord": [p.discord, p.discord_of],
+                        "sites": [p.sites, p.sites_of],
+                        "all": p.all(),
+                        "ms": ms,
+                    }),
+                    None => json!({ "strategy": strat.name, "error": "the engine did not start" }),
+                });
+            }
+            if !userspace {
+                self.stop_dpi();
+            }
+        }
+        *self.zapret_find.lock().unwrap() = None;
+        // winws2 was stopped for the measurements: the strategy that ran before comes back
+        if was_running && !self.dpi_running() {
+            if let Some(strat) = all.iter().find(|x| x.name == saved) {
+                if let Err(e) = self.start_zapret_with(strat).await {
+                    warn!("zapret2: could not bring {saved} back after the benchmark: {e}");
+                }
+            }
+        }
+        self.emit_state();
+        Ok(out)
     }
 
     /// Silent first-run DPI strategy discovery on userspace backends (`byedpi` / `zapret2-rs`):
@@ -1154,5 +1231,20 @@ impl Manager {
         }
         self.emit_state();
         r
+    }
+}
+
+/// The code and the severity a bypass failure is reported with. A provider that blocks everything and a device
+/// without a network are no faults of the engine: they must not look like one that did not start.
+fn dpi_incident(e: &Error) -> (&'static str, &'static str) {
+    let msg = e.to_string();
+    if matches!(e, Error::ZapretNoStrategy(_)) {
+        ("zapret.no_strategy", "warn")
+    } else if msg == crate::zapret::OFFLINE {
+        ("zapret.offline", "warn")
+    } else if msg.to_ascii_lowercase().contains("windivert") {
+        ("zapret.windivert", "error")
+    } else {
+        ("zapret.start", "error")
     }
 }

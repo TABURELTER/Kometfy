@@ -123,6 +123,8 @@ pub struct BuildInfo {
     pub main_groups: Vec<String>,
     pub chain_exits: Vec<String>,
     pub broken_chains: Vec<String>,
+    /// A chain enters through the built-in WARP.
+    pub warp_entry: bool,
     pub proxy_count: usize,
     /// Rules in front of the profile's own (always-direct lists + user rules + LAN): the UI skips
     /// this many entries of the core's rule list to show "rules from the profile".
@@ -135,6 +137,39 @@ pub struct BuildInfo {
     pub xray_dpi_nodes: usize,
     /// Servers Xray should have run but cannot: "name: reason".
     pub xray_skipped: Vec<String>,
+    /// Of those, how many are switched off because mihomo cannot run them either.
+    pub xray_blocked: usize,
+    /// A chosen VPN profile with no server left: traffic is held back, not sent from the person's own address.
+    pub paused: bool,
+}
+
+/// What the person sees while a VPN profile has no server left (the app's own requests still go out).
+pub const PAUSED_NO_SERVERS: &str = "the subscription has no servers left: traffic is paused, not sent without the VPN. Update the subscription or pick another one";
+
+/// The app's own processes: they keep going out directly while the VPN is paused, so the subscription can be updated.
+const OWN_PROCESSES: [&str; 5] = ["Kometfy.exe", "prismroute.exe", "Kometfy", "prismroute", "dev.prismroute.console"];
+
+/// A server that vanishes from a subscription makes a selector fall back to its first member: `DIRECT` goes last
+/// in every selector, so the fallback is another server, never the person's own address. A `DIRECT` chosen on
+/// purpose stays chosen (the core remembers the choice by name). A group whose server list is not downloaded yet holds
+/// the traffic back too: by default the core sends it directly.
+fn direct_last(root: &mut Mapping) {
+    let Some(Value::Sequence(groups)) = root.get_mut("proxy-groups") else { return };
+    for g in groups.iter_mut().filter_map(Value::as_mapping_mut) {
+        if g.contains_key("use") && !g.contains_key("empty-fallback") {
+            put(g, "empty-fallback", "REJECT");
+        }
+        if str_of(g, "type") != Some("select") {
+            continue;
+        }
+        if let Some(Value::Sequence(members)) = g.get_mut("proxies") {
+            let has_server = members.iter().any(|m| !matches!(m.as_str(), Some("DIRECT" | "REJECT" | "REJECT-DROP" | "PASS")));
+            if has_server && members.first().and_then(Value::as_str) == Some("DIRECT") {
+                let direct = members.remove(0);
+                members.push(direct);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -251,6 +286,12 @@ fn dns_block(s: &Settings, profile_dns: Option<&Mapping>) -> Mapping {
     }
     put(&mut d, "default-nameserver", strs(s.dns.default_nameserver.clone()));
     put(&mut d, "nameserver", strs(s.dns.nameserver.clone()));
+    // plain DNS only when no encrypted resolver found an address, so its forged "no such site" never wins
+    // (not `fallback-lazy-query`: with it, mihomo 1.19.34 never asks the fallback when every encrypted one fails)
+    put(&mut d, "fallback", strs(s.dns.default_nameserver.clone()));
+    let mut filter = Mapping::new();
+    put(&mut filter, "geoip", false);
+    d.insert(k("fallback-filter"), Value::Mapping(filter));
     if !s.dns.proxy_server_nameserver.is_empty() {
         put(
             &mut d,
@@ -356,6 +397,43 @@ fn add_rule_set(root: &mut Mapping, name: &str, url: &str) {
     }
 }
 
+/// Xray servers since v26.9.8 let a Reality client in only with an X25519MLKEM768 key share in its hello, and
+/// mihomo leaves it out unless it is told to keep it. A profile that decides for itself is obeyed.
+fn keep_reality_key_share(root: &mut Mapping) {
+    let Some(Value::Sequence(proxies)) = root.get_mut("proxies") else { return };
+    for m in proxies.iter_mut().filter_map(Value::as_mapping_mut) {
+        if let Some(Value::Mapping(r)) = m.get_mut("reality-opts") {
+            r.entry(k("support-x25519mlkem768")).or_insert(Value::Bool(true));
+        }
+    }
+}
+
+/// What "TLS compatibility" replaces with Firefox: on some networks VLESS + Reality with these breaks off, while
+/// Firefox gets through. Edge is no way out either: current Reality servers refuse its hello.
+const FIREFOX_REPLACES: [&str; 4] = ["chrome", "safari", "ios", "edge"];
+
+/// mihomo before this one leaves the post-quantum key share out of its Firefox hello, so current Reality servers
+/// refuse it (checked on loopback against Xray 26.10.31: 1.19.33 fails, 1.19.34 gets in).
+pub const FIREFOX_MIHOMO: &str = "v1.19.34";
+
+fn firefox_fingerprint(root: &mut Mapping) {
+    let Some(Value::Sequence(proxies)) = root.get_mut("proxies") else { return };
+    for m in proxies.iter_mut().filter_map(Value::as_mapping_mut) {
+        let replace = match str_of(m, "client-fingerprint") {
+            Some(f) => FIREFOX_REPLACES.contains(&f.to_ascii_lowercase().as_str()),
+            // a Reality server without one is Chrome to both cores
+            None => m.contains_key("reality-opts"),
+        };
+        if replace {
+            put(m, "client-fingerprint", "firefox");
+        }
+    }
+}
+
+/// Name (with a number) of the providers the app writes itself, next to the core's config: the nodes of its WARP, which
+/// it replaces one by one while the core runs.
+pub const OWN_PROVIDER: &str = "kometfy-warp-";
+
 /// Build the runtime config without user rules (validation of freshly imported profiles).
 pub fn build(
     profile_yaml: Option<&str>,
@@ -377,11 +455,13 @@ pub fn build_with_rules(
     user_rules: &[UserRule],
     tun_on: bool,
 ) -> Result<Built> {
-    build_all(profile_yaml, active_profile, s, chains, user_rules, tun_on, None)
+    build_all(profile_yaml, active_profile, s, chains, user_rules, tun_on, None, None)
 }
 
 /// [`build_with_rules`] plus the Xray helper: with `xray` set, the servers it takes over are
-/// replaced by SOCKS5 nodes that point to it and `Built::xray` holds its config.
+/// replaced by SOCKS5 nodes that point to it and `Built::xray` holds its config. `warp` is the
+/// built-in WARP for the chains that have it as a hop.
+#[allow(clippy::too_many_arguments)]
 pub fn build_all(
     profile_yaml: Option<&str>,
     active_profile: Option<&str>,
@@ -390,6 +470,7 @@ pub fn build_all(
     user_rules: &[UserRule],
     tun_on: bool,
     xray: Option<&XrayRun>,
+    warp: Option<&chain::WarpHop>,
 ) -> Result<Built> {
     let mut root = parse_root(profile_yaml)?;
     let profile_dns = root.get("dns").and_then(Value::as_mapping).cloned();
@@ -405,10 +486,19 @@ pub fn build_all(
         .get("proxy-providers")
         .and_then(Value::as_mapping)
         .is_some_and(|m| !m.is_empty());
+    // a chosen VPN profile with no server left must not quietly send everything from the person's own address
+    let paused = active_profile.is_some() && profile_yaml.is_some() && proxy_names.is_empty() && !has_providers;
     if proxy_names.is_empty() && !has_providers {
         root.insert(k("proxy-groups"), Value::Sequence(vec![]));
-        root.insert(k("rules"), strs(["MATCH,DIRECT"]));
+        if paused {
+            let mut rules: Vec<String> = OWN_PROCESSES.iter().map(|p| format!("PROCESS-NAME,{p},DIRECT")).collect();
+            rules.push("MATCH,REJECT".into());
+            root.insert(k("rules"), strs(rules));
+        } else {
+            root.insert(k("rules"), strs(["MATCH,DIRECT"]));
+        }
     } else {
+        direct_last(&mut root);
         if seq_len(&root, "proxy-groups") == 0 && !has_providers {
             root.insert(
                 k("proxy-groups"),
@@ -448,11 +538,17 @@ pub fn build_all(
     let mut info = BuildInfo {
         main_groups: main_groups(&root),
         proxy_count: proxy_names.len(),
+        paused,
         ..Default::default()
     };
-    let report = chain::inject(&mut root, chains, active_profile, &info.main_groups);
+    let report = chain::inject(&mut root, chains, &info.main_groups, warp);
+    info.warp_entry = report.warp_entry;
     info.chain_exits = report.exits;
     info.broken_chains = report.broken;
+    keep_reality_key_share(&mut root);
+    if s.tls_fingerprint == crate::settings::TlsFingerprint::Firefox {
+        firefox_fingerprint(&mut root);
+    }
 
     // After the chains: their hops after the first carry a `dialer-proxy` and stay with mihomo,
     // while a first hop that Xray runs is simply a SOCKS5 node to them.
@@ -474,6 +570,13 @@ pub fn build_all(
             if safe_rule_part(&run.exe_name) {
                 pre.insert(0, format!("PROCESS-NAME,{},DIRECT", run.exe_name.trim()));
             }
+        }
+    }
+
+    for name in xray_conf::block_orphans(&mut root) {
+        info.xray_blocked += 1;
+        if !info.xray_skipped.iter().any(|s| s.starts_with(&format!("{name}: "))) {
+            info.xray_skipped.push(format!("{name}: works only through the Xray core"));
         }
     }
 
@@ -586,6 +689,20 @@ fn proxy_endpoint(m: &Mapping) -> (String, u64) {
 }
 
 /// Plain proxies of a profile, for pickers (chain builder) that work with the core stopped.
+/// A profile's servers by name (the first of a repeated name), for a chain that reaches into another subscription.
+pub fn proxies_by_name(profile_yaml: &str) -> HashMap<String, Mapping> {
+    let Ok(root) = parse_root(Some(profile_yaml)) else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for m in root.get("proxies").and_then(Value::as_sequence).into_iter().flatten().filter_map(Value::as_mapping) {
+        if let Some(name) = str_of(m, "name") {
+            out.entry(name.to_string()).or_insert_with(|| m.clone());
+        }
+    }
+    out
+}
+
 pub fn list_nodes(profile_yaml: &str) -> Vec<NodeInfo> {
     let Ok(root) = parse_root(Some(profile_yaml)) else {
         return vec![];

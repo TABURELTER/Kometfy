@@ -72,6 +72,111 @@ async fn handshake(host: &str, via: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// Enough of a page to pass the 16–20 KB after which some providers freeze a connection they let start.
+const PAGE_BYTES: usize = 64 * 1024;
+/// Cloudflare's own page about the visitor, on every site behind it: `loc=` is the country the site sees.
+pub const TRACE: &str = "/cdn-cgi/trace";
+/// Countries ChatGPT turns away (OpenAI's list of supported ones leaves them out): the site answers, the service does not work.
+const NO_CHATGPT: [&str; 9] = ["RU", "BY", "CN", "HK", "MO", "IR", "KP", "SY", "CU"];
+
+/// The bypass check's hosts, with the page to read where the handshake alone would not tell. The first two are sites
+/// no Russian provider blocks, the next two foreign ones nobody blocks: when only the first two open, the network
+/// lets through a "white list". The rest are the parts of the services people complain about
+/// (`app/src/lib/check.ts` puts them together).
+pub const CHECK_SITES: [(&str, Option<&str>); 16] = [
+    ("ya.ru", None),
+    ("vk.com", None),
+    ("www.cloudflare.com", None),
+    ("github.com", None),
+    ("www.youtube.com", Some("/")),
+    ("i.ytimg.com", Some("/vi/jNQXAC9IVRw/hqdefault.jpg")),
+    ("redirector.googlevideo.com", None),
+    ("discord.com", Some("/")),
+    ("gateway.discord.gg", None),
+    ("cdn.discordapp.com", None),
+    ("web.telegram.org", None),
+    ("t.me", None),
+    ("web.whatsapp.com", Some("/")),
+    ("mmg.whatsapp.net", None),
+    ("www.instagram.com", Some("/")),
+    ("chatgpt.com", Some(TRACE)),
+];
+
+/// One host of the bypass check, directly or through a SOCKS5 proxy: the handshake, tried again once if it broke
+/// (links lose packets), and with a `path` the page behind it. `stage` as in `site`, and also `frozen` (the
+/// connection opened and went silent), `stub` (somebody else's certificate) and `country` (the service turns this
+/// country away; it is in `country`).
+pub async fn opens(host: &str, path: Option<&str>, via: Option<&str>) -> Value {
+    let mut r = site(host, via).await;
+    if r["ok"] == false {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        r = site(host, via).await;
+    }
+    r["host"] = json!(host);
+    let Some(path) = path.filter(|_| r["ok"] == true) else { return r };
+    match page(&format!("https://{host}{path}"), via).await {
+        Err(stage) => {
+            r["ok"] = json!(false);
+            r["stage"] = json!(stage);
+        }
+        Ok(body) if path == TRACE => {
+            if let Some(c) = trace_country(&body) {
+                r["country"] = json!(c);
+                if NO_CHATGPT.contains(&c) {
+                    r["ok"] = json!(false);
+                    r["stage"] = json!("country");
+                }
+            }
+        }
+        Ok(_) => {}
+    }
+    r
+}
+
+/// The start of a page, whatever its status: what matters is that the data keeps coming.
+async fn page(url: &str, via: Option<&str>) -> std::result::Result<String, &'static str> {
+    let builder = match via.map(reqwest::Proxy::all) {
+        Some(Ok(p)) => reqwest::Client::builder().proxy(p),
+        Some(Err(_)) => return Err("tcp"),
+        None => reqwest::Client::builder().no_proxy(),
+    };
+    let client = builder
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(15))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36")
+        .build()
+        .map_err(|_| "tcp")?;
+    let mut resp = client.get(url).send().await.map_err(|e| page_stage(&e))?;
+    let mut body = Vec::new();
+    while body.len() < PAGE_BYTES {
+        match resp.chunk().await {
+            Ok(Some(c)) => body.extend_from_slice(&c),
+            Ok(None) => break,
+            Err(_) => return Err("frozen"),
+        }
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+fn page_stage(e: &reqwest::Error) -> &'static str {
+    if e.is_timeout() {
+        return "frozen";
+    }
+    let mut cause: Option<&dyn std::error::Error> = Some(e);
+    while let Some(c) = cause {
+        if c.to_string().contains("certificate") {
+            return "stub";
+        }
+        cause = c.source();
+    }
+    "reset"
+}
+
+fn trace_country(body: &str) -> Option<&str> {
+    body.lines().find_map(|l| l.strip_prefix("loc=")).map(str::trim).filter(|c| c.len() == 2)
+}
+
 /// An address no public site answers on: what a provider's DNS gives instead of a blocked name.
 fn bogus(ip: &IpAddr) -> bool {
     match ip {
@@ -242,11 +347,20 @@ fn short(s: &str) -> String {
 }
 
 /// Two different free local ports, for the test core's controller and its proxy (both held while asking, so the
-/// system cannot hand out the same one twice).
+/// system cannot hand out the same one twice). The proxy (mixed) takes UDP on its port as well and does not start
+/// without it, and a port free over TCP often is not over UDP (Windows keeps whole blocks of them for Hyper-V and
+/// WSL): so the proxy's port is one the system hands out for UDP, and free over TCP too.
 fn free_ports() -> Option<(u16, u16)> {
-    let a = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
-    let b = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
-    Some((a.local_addr().ok()?.port(), b.local_addr().ok()?.port()))
+    let ctl = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+    let ctl_port = ctl.local_addr().ok()?.port();
+    for _ in 0..20 {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").ok()?;
+        let port = udp.local_addr().ok()?.port();
+        if port != ctl_port && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return Some((ctl_port, port));
+        }
+    }
+    None
 }
 
 /// A core of its own with only these servers, a controller and a proxy on free local ports: each server's delay
@@ -406,6 +520,48 @@ mod tests {
             assert!(bogus(&ip.parse().unwrap()), "{ip}");
         }
         assert!(!bogus(&"142.250.74.46".parse().unwrap()));
+    }
+
+    #[test]
+    fn the_test_core_gets_a_proxy_port_free_over_tcp_and_udp() {
+        for _ in 0..20 {
+            let (ctl, mixed) = free_ports().unwrap();
+            assert_ne!(ctl, mixed);
+            assert!(std::net::UdpSocket::bind(("127.0.0.1", mixed)).is_ok(), "port {mixed} is busy over UDP");
+            assert!(std::net::TcpListener::bind(("127.0.0.1", mixed)).is_ok(), "port {mixed} is busy over TCP");
+        }
+    }
+
+    #[test]
+    fn the_country_a_site_sees_is_read_from_its_trace() {
+        assert_eq!(trace_country("fl=1\nip=203.0.113.7\nloc=RU\ntls=TLSv1.3\n"), Some("RU"));
+        assert_eq!(trace_country("<html>challenge</html>"), None);
+    }
+
+    /// A page is fine when it ends, whatever its size, and `frozen` when it goes silent past the first kilobytes.
+    #[tokio::test]
+    async fn a_page_that_goes_silent_half_way_is_frozen() {
+        for (sent, stage) in [(20_000, None), (16_000, Some("frozen"))] {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", l.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut s, _) = l.accept().await.unwrap();
+                let _ = s.read(&mut [0u8; 1024]).await;
+                let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 20000\r\n\r\n").await;
+                let _ = s.write_all(&vec![b'x'; sent]).await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            });
+            assert_eq!(page(&url, None).await.err(), stage, "{sent} bytes of 20000");
+        }
+    }
+
+    /// `cargo test -p prism-connect --lib live_sites -- --ignored --nocapture`: what this network says right now.
+    #[tokio::test]
+    #[ignore = "asks real sites"]
+    async fn live_sites() {
+        for (host, path) in CHECK_SITES {
+            println!("{}", opens(host, path, None).await);
+        }
     }
 
     #[tokio::test]

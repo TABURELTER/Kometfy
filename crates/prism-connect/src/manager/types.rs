@@ -103,6 +103,10 @@ pub struct XrayInfo {
     pub kinds: BTreeMap<String, String>,
     /// Servers Xray could not take over, "name: reason".
     pub skipped: Vec<String>,
+    /// Of those, how many are switched off: mihomo cannot run them either.
+    pub blocked: usize,
+    /// The installed core is older than the oldest one the app calls current.
+    pub outdated: bool,
     /// The installed core knows the `fragment` mask (older ones use a deprecated outbound).
     pub fragment_mask: bool,
 }

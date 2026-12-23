@@ -21,6 +21,15 @@ use crate::util::CREATE_NO_WINDOW;
 /// a `freedom` outbound, which newer cores still accept but call deprecated).
 pub const FINALMASK_FRAGMENT: [u32; 3] = [26, 3, 23];
 
+/// The oldest release the app calls current: it has every transport and mask the converter writes
+/// (XDRIVE asks for this very one). An older core still runs the servers it understands.
+pub const MINIMUM: [u32; 3] = [26, 11, 9];
+
+/// A known version below [`MINIMUM`].
+pub fn is_outdated(version: Option<&str>) -> bool {
+    version.and_then(version_tuple).is_some_and(|v| v < MINIMUM)
+}
+
 /// `Xray 26.10.31 (Xray, Penetrates Everything.) a4a3dff (go1.27.3 windows/amd64)` -> `v26.10.31`
 pub fn parse_version(out: &str) -> Option<String> {
     let first = out.lines().next()?;
@@ -142,6 +151,8 @@ mod tests {
         assert_eq!(version_tuple("alpha-abc"), None);
         assert!(version_tuple("v26.3.22").unwrap() < FINALMASK_FRAGMENT);
         assert!(version_tuple("v26.10.31").unwrap() >= FINALMASK_FRAGMENT);
+        assert!(is_outdated(Some("v26.10.31")) && !is_outdated(Some("v26.11.9")) && !is_outdated(Some("v27.1.1")));
+        assert!(!is_outdated(None), "an unknown version is not called old");
     }
 
     #[test]

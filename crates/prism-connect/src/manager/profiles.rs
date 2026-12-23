@@ -352,7 +352,7 @@ impl Manager {
     pub async fn write_profile(self: &Arc<Self>, id: &str, text: &str) -> Result<()> {
         config::build(Some(text), None, &self.settings(), &[], false)?;
         let old = self.profiles.lock().unwrap().read(id)?;
-        let nodes = config::list_nodes(text).len();
+        let (nodes, old_nodes) = (config::list_nodes(text).len(), config::list_nodes(&old).len());
         {
             let mut store = self.profiles.lock().unwrap();
             store.write(id, text)?;
@@ -364,7 +364,14 @@ impl Manager {
         if self.settings().active_profile.as_deref() == Some(id) {
             let _g = self.op_lock("write_profile").await;
             if let Err(e) = self.reload_locked().await {
-                let _ = self.profiles.lock().unwrap().write(id, &old);
+                // the old text with its own count, in the index on disk too
+                let mut store = self.profiles.lock().unwrap();
+                let _ = store.write(id, &old);
+                if let Some(p) = store.get_mut(id) {
+                    p.nodes = old_nodes;
+                }
+                let _ = store.save_index();
+                drop(store);
                 self.emit_state();
                 return Err(e);
             }
@@ -396,6 +403,9 @@ impl Manager {
     // ---------------------------------------------------------------- chains
 
     pub async fn save_chain(self: &Arc<Self>, mut c: Chain) -> Result<Chain> {
+        if c.hops.iter().any(|h| h == chain::WARP_HOP) {
+            self.prepare_warp_hop(&c).await?;
+        }
         let _g = self.op_lock("save_chain").await;
         if c.profile.is_none() {
             c.profile = self.settings().active_profile;
@@ -406,6 +416,44 @@ impl Manager {
         }
         self.emit_state();
         Ok(saved)
+    }
+
+    /// Gives each chain the servers its hops name that the active subscription lacks: from the chain's own
+    /// subscription first, then from any other, so choosing another subscription never breaks a saved chain.
+    /// The built-in WARP profile stays out (its hop is `@warp`). shortcut: a hop is a server's name only, so a
+    /// name found in two subscriptions resolves to the chain's own one, else the first found; keep each hop's
+    /// subscription in the chain if that ever picks the wrong server.
+    pub(super) fn fill_chain_pools(&self, chains: &mut [Chain], active: Option<&str>, active_yaml: Option<&str>) {
+        if chains.is_empty() {
+            return;
+        }
+        let hidden = self.warp_profile_id();
+        let own = active_yaml.map(config::proxies_by_name).unwrap_or_default();
+        let subs: Vec<(String, std::collections::HashMap<String, serde_yaml::Mapping>)> = {
+            let store = self.profiles.lock().unwrap();
+            store
+                .items()
+                .iter()
+                .filter(|p| Some(p.id.as_str()) != active && Some(&p.id) != hidden.as_ref())
+                .filter_map(|p| store.read(&p.id).ok().map(|y| (p.id.clone(), config::proxies_by_name(&y))))
+                .collect()
+        };
+        for c in chains.iter_mut() {
+            let home = c.profile.as_deref().filter(|h| Some(*h) != active);
+            let home = home.and_then(|id| subs.iter().find(|(sid, _)| sid == id)).map(|(_, m)| m);
+            for h in c.hops.iter().filter(|h| *h != chain::WARP_HOP) {
+                let found = home.and_then(|m| m.get(h)).or_else(|| {
+                    if own.contains_key(h) {
+                        None
+                    } else {
+                        subs.iter().find_map(|(_, m)| m.get(h))
+                    }
+                });
+                if let Some(m) = found {
+                    c.pool.insert(h.clone(), m.clone());
+                }
+            }
+        }
     }
 
     pub async fn remove_chain(self: &Arc<Self>, id: &str) -> Result<()> {
@@ -435,26 +483,8 @@ impl Manager {
         if !self.running() {
             return Err(Error::msg("start the core first"));
         }
-        // A subscription may have been removed and reimported with a new ID,
-        // while the saved chain still references its previous profile. Rebind
-        // only on the user's explicit activation and only after confirming the
-        // current profile contains every hop. Never change an unrelated chain.
-        let settings = self.settings();
-        if chain.profile.is_some() && chain.profile != settings.active_profile {
-            let active = settings.active_profile.as_deref().ok_or_else(|| Error::msg("select a profile first"))?;
-            let yaml = self.profiles.lock().unwrap().read(active)?;
-            let rebound = rebind_chain_to_profile(&chain, active, &yaml, &settings)?;
-            self.chains.lock().unwrap().save(rebound.clone())?;
-            if let Err(error) = self.reload_locked().await {
-                let restored = self.chains.lock().unwrap().save(chain.clone());
-                if let Err(restore_error) = restored {
-                    return Err(Error::msg(format!("could not activate chain: {error}; could not restore saved chain: {restore_error}")));
-                }
-                let _ = self.reload_locked().await;
-                self.emit_state();
-                return Err(Error::msg(format!("could not activate chain: {error}")));
-            }
-        }
+        // a chain from another subscription needs no rebinding: each build brings its servers along
+        // (fill_chain_pools), whichever subscription is active
         let mut info = self.build_info.lock().unwrap().clone();
         // A prior save may have left the running core on an older config.
         // Surface its real reload error instead of misreporting a missing server.

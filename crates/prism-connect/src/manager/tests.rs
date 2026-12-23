@@ -59,16 +59,24 @@
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn selecting_chain_from_old_profile_rebinds_only_if_all_hops_exist() {
-        let chain = Chain { id: "old-chain".into(), name: "ru -> bit usa".into(),
-            hops: vec!["entry".into(), "exit".into()], profile: Some("removed-profile".into()) };
-        let yaml = "proxies:\n  - {name: entry, type: vless, server: example.com, port: 443}\n  - {name: exit, type: mieru, server: example.net, port: 443}\n";
-        let rebound = rebind_chain_to_profile(&chain, "current-profile", yaml, &Settings::default()).unwrap();
-        assert_eq!(rebound.profile.as_deref(), Some("current-profile"));
-        assert_eq!(chain.profile.as_deref(), Some("removed-profile"));
-        let missing = "proxies:\n  - {name: entry, type: vless, server: example.com, port: 443}\n";
-        assert!(rebind_chain_to_profile(&chain, "current-profile", missing, &Settings::default()).is_err());
+    #[tokio::test]
+    async fn a_chain_finds_its_servers_in_any_subscription() {
+        let dir = std::env::temp_dir().join(format!("kometfy-pool-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let manager = Manager::new(dir.clone(), Arc::new(|_, _| {})).unwrap();
+        let home = manager.import_profile("proxies:\n  - {name: A, type: socks5, server: 1.1.1.1, port: 1}\n  - {name: B, type: socks5, server: 2.2.2.2, port: 2}\n", None).await.unwrap();
+        let other = manager.import_profile("proxies:\n  - {name: C, type: socks5, server: 3.3.3.3, port: 3}\n  - {name: B, type: socks5, server: 9.9.9.9, port: 9}\n", None).await.unwrap();
+        let active_yaml = manager.profiles.lock().unwrap().read(&other.id).unwrap();
+        let mut chains = [Chain { hops: vec!["A".into(), "B".into()], profile: Some(home.id.clone()), ..Default::default() },
+            Chain { hops: vec!["C".into(), "A".into()], profile: Some(other.id.clone()), ..Default::default() }];
+        manager.fill_chain_pools(&mut chains, Some(&other.id), Some(&active_yaml));
+        // the chain's own subscription wins over a same-named server of the active one
+        assert_eq!(chains[0].pool["B"].get("server").and_then(|v| v.as_str()), Some("2.2.2.2"));
+        assert!(chains[0].pool.contains_key("A"));
+        // a server the active subscription has is left to it; a missing one comes from any other
+        assert!(!chains[1].pool.contains_key("C"));
+        assert_eq!(chains[1].pool["A"].get("server").and_then(|v| v.as_str()), Some("1.1.1.1"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -210,12 +218,50 @@
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     fn test_manager() -> (Arc<Manager>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("prism-lifecycle-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let manager = Manager::new(dir.clone(), Arc::new(|_, _| {})).unwrap();
         (manager, dir)
+    }
+
+    /// Without a connection the core only keeps the servers visible. When the system kills it, it comes back by
+    /// itself and no error is shown. Needs a real core: the one bundled with the app, else the test passes idle.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_idle_core_that_dies_comes_back_quietly() {
+        let bundled = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/src-tauri/binaries/mihomo-x86_64-pc-windows-msvc.exe");
+        if !bundled.is_file() {
+            return;
+        }
+        let (manager, dir) = test_manager();
+        {
+            let mut s = manager.settings.write().unwrap();
+            s.core_path = Some(bundled.to_string_lossy().into_owned());
+            s.mixed_port = free_port();
+            s.controller_port = free_port();
+        }
+        manager.start_core().await.unwrap();
+        let first = manager.core.pid().unwrap();
+        let killed = std::process::Command::new("taskkill").args(["/F", "/PID", &first.to_string()]).output().unwrap();
+        assert!(killed.status.success());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while manager.core.pid().is_some() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        manager.handle_core_exit().await;
+        let second = manager.core.pid().expect("the core is back");
+        assert_ne!(first, second);
+        assert!(!manager.settings().connected);
+        assert_eq!(manager.state().last_error, None);
+        assert!(manager.core.last_exit().contains("exit code"), "{}", manager.core.last_exit());
+        manager.stop_core().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A fresh install stores the smart mode, but with no key the free tools are all there is: the bypass must
@@ -606,6 +652,24 @@
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn swap_reserved_ports_moves_a_proxy_port_taken_over_udp() {
+        let dir = std::env::temp_dir().join(format!("kometfy-port-swap-udp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let m = Manager::new(dir.clone(), Arc::new(|_, _| {})).unwrap();
+        // free over TCP, taken over UDP: mihomo would open no proxy port at all
+        let udp = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let port = udp.local_addr().unwrap().port();
+        m.settings.write().unwrap().mixed_port = port;
+        m.swap_reserved_ports();
+        let moved = m.settings().mixed_port;
+        assert_ne!(moved, port, "a proxy port busy over UDP must be swapped");
+        assert!(std::net::TcpListener::bind(("127.0.0.1", moved)).is_ok(), "{moved} is busy over TCP");
+        assert!(std::net::UdpSocket::bind(("127.0.0.1", moved)).is_ok(), "{moved} is busy over UDP");
+        drop(udp);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn wait_ready_while_aborts_immediately_when_core_exits() {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -689,4 +753,21 @@
 
         mgr.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_second_address_source_gives_the_address_and_the_country() {
+        let v = helpers::trace_ip("fl=1\nip=203.0.113.7\nts=1\ncolo=ARN\nloc=RU\nwarp=on\n").unwrap();
+        assert_eq!((v["ip"].as_str(), v["country_code"].as_str(), v["flag"].as_str()), (Some("203.0.113.7"), Some("RU"), Some("🇷🇺")));
+        assert_eq!(helpers::trace_ip("ip=2001:db8::1\nloc=\n").unwrap()["flag"], "");
+        assert!(helpers::trace_ip("<html>blocked</html>").is_none());
+    }
+
+    #[test]
+    fn zapret_does_not_start_beside_the_free_warp() {
+        use crate::settings::{AppMode, FreeEngine, Settings};
+        let s = |app_mode, free_engine, free_on| Settings { app_mode, free_engine, free_on, ..Default::default() };
+        assert!(helpers::zapret_paused_by_vpn(&s(AppMode::FreeAntiDpi, FreeEngine::Warp, true)));
+        assert!(!helpers::zapret_paused_by_vpn(&s(AppMode::FreeAntiDpi, FreeEngine::Zapret, true)));
+        assert!(!helpers::zapret_paused_by_vpn(&s(AppMode::SmartHybridVpn, FreeEngine::Warp, true)), "the engine belongs to the free mode");
     }

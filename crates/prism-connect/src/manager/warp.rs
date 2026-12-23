@@ -8,7 +8,12 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{error::Result, remote::PromoRedeemResult, warp};
+use crate::{
+    chain::{Chain, WarpHop},
+    error::Result,
+    remote::PromoRedeemResult,
+    warp,
+};
 
 use super::Manager;
 
@@ -26,6 +31,10 @@ impl Manager {
     }
 
     pub(super) fn sync_gifts(&self) {}
+
+    pub(super) async fn warp_check(&self) -> serde_json::Value {
+        serde_json::json!({ "error": "WARP is not built into the open core" })
+    }
 
     pub(super) fn warp_throttle_kbps(&self) -> u32 {
         0
@@ -62,7 +71,10 @@ impl Manager {
             &self.warp_last_scan,
             &self.warp_active_mode,
             &self.warp_pinned_endpoint,
+            &self.warp_wish,
+            &self.warp_disguise,
             &self.warp_optimizing,
+            &self.warp_net_changed,
             &self.warp_last_sync_bytes,
         );
         false
@@ -81,9 +93,22 @@ impl Manager {
         });
     }
 
-    pub(super) fn spawn_warp_post_switch_check(self: &Arc<Self>) {}
+    /// A chain with WARP in it stays broken here.
+    pub(super) fn warp_hop_for(&self, _chains: &[Chain]) -> Option<WarpHop> {
+        None
+    }
+
+    pub(super) async fn prepare_warp_hop(self: &Arc<Self>, _chain: &Chain) -> Result<()> {
+        Err(warp::not_built_in())
+    }
 
     pub(super) fn spawn_warp_optimizer(self: &Arc<Self>) {}
+
+    pub(super) async fn show_warp_slots(&self, _proxies: &mut serde_json::Value) {}
+
+    pub(super) async fn warp_slot_delay(&self, _path: &str) -> Option<String> {
+        None
+    }
 
     pub fn warp_quota(&self) -> warp::WarpQuota {
         warp::WarpQuota::default()

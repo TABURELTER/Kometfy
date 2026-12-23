@@ -62,6 +62,7 @@ async fn live_01_zapret2_rs_matrix_and_3x_determinism() {
         "z2-oob",
         "z2-circular",
         "z2-disorder",
+        "z2-ttl-disorder",
         "z2-multisplit",
         "z2-fake-ts",
         "z2-tlsrec",

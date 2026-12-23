@@ -45,6 +45,16 @@ use crate::util::CREATE_NO_WINDOW;
 
 
 
+/// The address and the country in Cloudflare's answer (`ip=...`, `loc=...` lines), in the form `ip_info` gives.
+pub(super) fn trace_ip(trace: &str) -> Option<Value> {
+    let field = |k: &str| trace.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(str::trim).filter(|v| !v.is_empty());
+    let ip: std::net::IpAddr = field("ip")?.parse().ok()?;
+    let country = field("loc").filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_uppercase()));
+    // two regional indicator letters make a flag
+    let flag: Option<String> = country.and_then(|c| c.bytes().map(|b| char::from_u32(0x1F1E6 + u32::from(b - b'A'))).collect());
+    Some(json!({ "ip": ip.to_string(), "country": null, "country_code": country, "city": null, "isp": null, "flag": flag.unwrap_or_default() }))
+}
+
 pub(super) fn enc(s: &str) -> String {
     utf8_percent_encode(s, NON_ALPHANUMERIC).to_string()
 }
@@ -133,8 +143,12 @@ pub(super) fn vpn_on(s: &Settings) -> bool {
 }
 
 /// True when the active VPN mode requires Zapret2 to pause (`FullTunnelVPN`, `Global` mode,
-/// or `SmartHybridVPN` with combined mode explicitly turned off).
+/// or `SmartHybridVPN` with combined mode explicitly turned off), or the free mode runs on WARP: its two engines
+/// exclude each other, and the choice of Zapret is only remembered.
 pub(super) fn zapret_paused_by_vpn(s: &Settings) -> bool {
+    if s.app_mode == crate::settings::AppMode::FreeAntiDpi {
+        return s.free_on && s.free_engine == crate::settings::FreeEngine::Warp;
+    }
     vpn_on(s)
         && (s.app_mode == crate::settings::AppMode::FullTunnelVpn
             || s.mode == crate::settings::Mode::Global
@@ -147,6 +161,16 @@ pub(super) fn combined_mode_wanted(s: &Settings) -> bool {
         && s.mode == crate::settings::Mode::Rule
         && s.smart.combine_zapret
         && s.zapret.enabled
+}
+
+/// Does the app connect by itself when it starts? The free mode was chosen on purpose: the VPN does not come up behind
+/// the user's back there. Its own WARP comes back like Zapret does: when it was on.
+pub(super) fn connects_on_start(s: &Settings) -> bool {
+    let free = s.app_mode == crate::settings::AppMode::FreeAntiDpi;
+    if free && s.free_engine == crate::settings::FreeEngine::Warp {
+        return s.free_on;
+    }
+    s.auto_connect && (!free || s.adblock || s.ai_access || s.games_dns)
 }
 
 /// May the free tools run now: always beside a VPN mode, and in the free mode while its main switch is on.
@@ -172,19 +196,8 @@ pub(super) fn config_fingerprint(s: &Settings) -> Value {
     json!([
         s.tun, s.dns, s.bypass, s.ipv6, s.log_level, s.unified_delay, s.tcp_concurrent,
         s.find_process_mode, s.mode, s.xray, s.dpi, s.adblock, s.app_mode, s.free_engine, s.ai_access, s.games_dns,
-        s.smart, s.zapret.enabled, s.zapret.domains, s.zapret.engine
+        s.smart, s.zapret.enabled, s.zapret.domains, s.zapret.engine, s.tls_fingerprint
     ])
-}
-
-/// Check the current profile before moving an explicitly selected chain to it.
-pub(super) fn rebind_chain_to_profile(chain: &Chain, active: &str, yaml: &str, settings: &Settings) -> Result<Chain> {
-    let mut rebound = chain.clone();
-    rebound.profile = Some(active.to_owned());
-    let candidate = config::build(Some(yaml), Some(active), settings, &[rebound.clone()], false)?;
-    if !candidate.info.chain_exits.contains(&chain::exit_name(chain)) {
-        return Err(Error::msg("one or more chain servers are missing from the active profile"));
-    }
-    Ok(rebound)
 }
 
 #[cfg(target_os = "macos")]

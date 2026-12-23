@@ -91,8 +91,17 @@ impl Manager {
         };
         // Keep listeners open until both ports are picked, so the two never get the same one.
         let mut held = Vec::new();
-        let mut pick = |host: &str, port: u16| -> Option<(u16, std::io::ErrorKind)> {
-            match std::net::TcpListener::bind((host, port)) {
+        // The proxy (mixed) takes UDP on its port as well, and mihomo opens neither without the other. Windows
+        // reserves blocks of UDP ports of their own, so there a port free over TCP is not enough.
+        let mut pick = |host: &str, port: u16, udp: bool| -> Option<(u16, std::io::ErrorKind)> {
+            let both = |p: u16| {
+                let l = std::net::TcpListener::bind((host, p))?;
+                if udp {
+                    std::net::UdpSocket::bind((host, p))?;
+                }
+                Ok::<_, std::io::Error>(l)
+            };
+            match both(port) {
                 Ok(l) => {
                     held.push(l);
                     None
@@ -103,7 +112,11 @@ impl Manager {
                         std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AddrInUse
                     ) =>
                 {
-                    let l = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+                    // a port the system hands out for UDP is outside its reserved UDP blocks
+                    let l = (0..20).find_map(|_| {
+                        let p = if udp { std::net::UdpSocket::bind((host, 0)).ok()?.local_addr().ok()?.port() } else { 0 };
+                        both(p).ok()
+                    })?;
                     let p = l.local_addr().ok()?.port();
                     held.push(l);
                     Some((p, e.kind()))
@@ -111,9 +124,9 @@ impl Manager {
                 Err(_) => None,
             }
         };
-        let new_controller = pick("127.0.0.1", controller);
+        let new_controller = pick("127.0.0.1", controller, false);
         let mixed_host = if allow_lan { "0.0.0.0" } else { "127.0.0.1" };
-        let new_mixed = pick(mixed_host, mixed);
+        let new_mixed = pick(mixed_host, mixed, true);
         if new_controller.is_none() && new_mixed.is_none() {
             return;
         }
@@ -138,6 +151,12 @@ impl Manager {
 
     pub(super) fn build_config(&self, with_xray: bool, refused: &BTreeMap<String, String>) -> Result<config::Built> {
         let mut s = self.settings();
+        // Firefox on an older mihomo would break the Reality servers that work as they are
+        if s.tls_fingerprint == crate::settings::TlsFingerprint::Firefox
+            && self.resolve_core().ok().and_then(|b| self.cached_version(&b)).is_some_and(|v| coredl::is_newer(&v, config::FIREFOX_MIHOMO))
+        {
+            s.tls_fingerprint = crate::settings::TlsFingerprint::Auto;
+        }
         let remote_settings = self.remote.doc().settings;
         // Remote kill-switches: disable broken built-in filters in generated configs without altering saved user prefs.
         s.adblock = s.adblock && remote_settings.feature_enabled("adblock");
@@ -155,9 +174,11 @@ impl Manager {
             s.active_profile.clone()
         };
         let yaml = active.as_deref().and_then(|id| self.profiles.lock().unwrap().read(id).ok());
-        let chains = if free { Vec::new() } else { self.chains.lock().unwrap().items().to_vec() };
+        let mut chains = if free { Vec::new() } else { self.chains.lock().unwrap().items().to_vec() };
+        self.fill_chain_pools(&mut chains, active.as_deref(), yaml.as_deref());
         let rules = self.rules.lock().unwrap().items().to_vec();
         let run = if with_xray && !free { self.xray_plan_input(&s, refused) } else { None };
+        let warp = self.warp_hop_for(&chains);
         let mut built = config::build_all(
             yaml.as_deref(),
             active.as_deref(),
@@ -166,7 +187,11 @@ impl Manager {
             &rules,
             self.tun_on.load(SeqCst),
             run.as_ref(),
+            warp.as_ref(),
         )?;
+        if built.info.xray_blocked > 0 && with_xray && s.xray.mode != XrayMode::Off && self.resolve_xray().is_none() {
+            self.set_xray_issue(Some("missing".into()));
+        }
         if s.adblock && self.ads_more_file().is_file() {
             built.yaml = config::with_more_ads(&built.yaml)?;
         }
@@ -230,14 +255,21 @@ impl Manager {
         }
         // Built-in WARP soft speed throttling + UDP probe bypass (so background scans measure
         // direct ISP latency even on desktop TUN and never count against daily WARP quota).
-        if self.active_warp_running() {
+        let active_warp = self.active_warp_running();
+        if active_warp || built.info.warp_entry {
             built.yaml = config::with_warp_probe_bypass(&built.yaml)?;
+        }
+        if active_warp {
             // t.me and Telegram's other web domains: the tunnel when it reaches them, direct when it does not
             let tunnel = built.info.main_groups.first().cloned().unwrap_or_else(|| "PROXY".to_string());
             built.yaml = config::with_telegram_web_fallback(&built.yaml, &tunnel)?;
             if let Some((up_port, relay_port)) = self.ensure_warp_throttle_relay() {
                 built.yaml = config::with_warp_throttle(&built.yaml, up_port, relay_port)?;
             }
+        }
+        if active_warp || built.info.warp_entry {
+            // last: each node into a file of its own, so that a dead one is replaced without a reload
+            built.yaml = crate::warp::config::with_slots(&built.yaml, &self.paths.runtime_dir(), active_warp)?;
         }
         Ok(built)
     }
@@ -280,7 +312,13 @@ impl Manager {
 
     pub(super) async fn validate(&self, bin: &Path, cfg: &Path) -> Result<()> {
         let (b, h, c) = (bin.to_path_buf(), self.paths.runtime_dir(), cfg.to_path_buf());
-        tokio::task::spawn_blocking(move || mihomo::validate(&b, &h, &c))
+        tokio::task::spawn_blocking(move || {
+            let seeded = mihomo::seed_rule_sets(&h, &c);
+            if !seeded.is_empty() {
+                info!("rule sets {} start empty and download in the background", seeded.join(", "));
+            }
+            mihomo::validate(&b, &h, &c)
+        })
             .await
             .map_err(|e| Error::msg(e.to_string()))?
     }
@@ -331,6 +369,7 @@ impl Manager {
         self.expected_running.store(true, SeqCst);
         self.spawn_streams();
         self.clear_last_error();
+        self.note_paused();
         Ok(())
     }
 
@@ -588,6 +627,7 @@ impl Manager {
         ctl.close_all_connections().await;
         *self.build_info.lock().unwrap() = built.info;
         self.clear_last_error();
+        self.note_paused();
         self.mark_net_mutation();
         Ok(())
     }
@@ -623,10 +663,9 @@ impl Manager {
                 let _ = ctl
                     .request("PATCH", "/configs", Some(json!({ "tun": { "enable": false } })))
                     .await;
-                let tail = self.log_tail(10);
-                let why = mihomo::summarize_error(&tail);
+                let why = mihomo::line_with(&self.log_tail(LOG_RING), mihomo::TUN_ERROR).unwrap_or_default();
                 self.metrics.count(metrics::name::TUN_FAILED);
-                return Err(Error::msg(format!("TUN adapter '{device}' did not start. {why}")));
+                return Err(Error::msg(format!("TUN adapter '{device}' did not start. {why}").trim_end()));
             }
             sync_linux_mark_rule(true);
             self.metrics.millis(metrics::name::TUN_MS, began.elapsed());
@@ -690,7 +729,13 @@ impl Manager {
                     } else if result.is_err() {
                         if let Ok(mut owner) = self.proxy_guard_core.lock() { *owner = None; }
                     }
-                    result.map_err(Error::msg)?;
+                    if let Err(e) = result {
+                        // macOS puts a proxy into effect only while some network is up: without one nothing is broken
+                        if e.contains("did not become active") && !crate::zapret::online().await {
+                            return Err(Error::msg(super::NO_NETWORK));
+                        }
+                        return Err(Error::msg(e));
+                    }
                     if !crate::sysproxy_macos_read::current_location_id().is_ok_and(|current| current == location) {
                         self.restore_proxy_for_stop().await?;
                         return Err(Error::msg("network location changed while enabling system proxy"));
@@ -714,8 +759,21 @@ impl Manager {
                 self.prepare_macos_proxy_guard().await?;
             }
         }
-        let _g = self.op_lock("connect").await;
-        self.connect_locked().await
+        let r = {
+            let _g = self.op_lock("connect").await;
+            self.connect_locked().await
+        };
+        // The guard did not answer in time (a Mac that has just started is slow) and its channel closed: what the
+        // "recover" button does, a new guard that restores the proxy first, and then one more try.
+        #[cfg(all(target_os = "macos", feature = "macos-native-bridge"))]
+        if r.is_err() && self.recovery_required.load(SeqCst) && !self.legacy_recovery_required.load(SeqCst) {
+            warn!("the proxy guard was lost while connecting; recovering and trying once more");
+            if self.retry_proxy_recovery().await.is_ok() {
+                let _g = self.op_lock("connect").await;
+                return self.connect_locked().await;
+            }
+        }
+        r
     }
 
     pub(super) async fn connect_locked(self: &Arc<Self>) -> Result<()> {

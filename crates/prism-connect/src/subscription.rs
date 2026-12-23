@@ -335,11 +335,22 @@ fn normalize_depth(body: &str, depth: u8) -> Result<Normalized> {
                 false,
             )?;
             return Ok(Normalized {
-                nodes: 1,
+                nodes: yaml.matches("- name: WARP ").count(),
                 yaml,
                 source: Source::WireGuard,
                 warnings: vec![],
             });
+        }
+    }
+
+    // Xray's own JSON, one config per server (3x-ui's JSON subscription): the only way XDRIVE comes
+    if text.starts_with('[') || text.starts_with('{') {
+        if let Some(p) = links::parse_xray_json(text) {
+            if p.proxies.is_empty() {
+                let why = p.errors.first().map_or("no servers in it", String::as_str);
+                return Err(Error::msg(format!("no usable servers found ({why})")));
+            }
+            return from_proxies(p.proxies, Source::Links, p.errors);
         }
     }
 

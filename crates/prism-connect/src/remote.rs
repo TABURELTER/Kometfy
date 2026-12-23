@@ -519,6 +519,17 @@ impl Remote {
     }
 
     /// `POST /v1/pulse`: send zero-PII daily/weekly active counts and coarse connection/DPI counters.
+    /// `POST /v1/diagnostics`: a diagnostics report the person chose to send; the answer is the code they quote to
+    /// support, by which the report is found in the admin panel.
+    pub async fn upload_diagnostics(&self, base: &str, body: &Value) -> Result<String> {
+        let resp = self.http.post(format!("{base}/v1/diagnostics")).json(body).send().await?;
+        if !resp.status().is_success() {
+            return Err(Error::msg(format!("diagnostics upload: {}", resp.status())));
+        }
+        let v: Value = resp.json().await?;
+        v["code"].as_str().map(str::to_string).ok_or_else(|| Error::msg("diagnostics upload: no code in the answer"))
+    }
+
     pub async fn send_pulse(&self, base: &str, body: &Value) -> Result<()> {
         self.post(&format!("{base}/v1/pulse"), body).await
     }

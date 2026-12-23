@@ -132,13 +132,15 @@ dns:
   - 8.8.8.8
   - 1.1.1.1
   nameserver:
-  - https://dns.google/dns-query
+  - https://8.8.8.8/dns-query
   - https://1.1.1.1/dns-query
+  - https://common.dot.dns.yandex.net/dns-query
+  fallback:
   - 77.88.8.8
-  proxy-server-nameserver:
-  - 77.88.8.8
-  - https://dns.google/dns-query
-  - https://1.1.1.1/dns-query
+  - 8.8.8.8
+  - 1.1.1.1
+  fallback-filter:
+    geoip: false
 sniffer:
   enable: true
   force-dns-mapping: true
