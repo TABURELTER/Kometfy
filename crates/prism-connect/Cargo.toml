@@ -37,7 +37,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 # Telegram bridge (`tgbridge`) & WarpScout (`warp`): obfuscated2, WireGuard Noise_IKpsk2, MASQUE ECDSA
 aes = "0.8"
-ctr = "0.9"
+ctr = "0.10"
 getrandom = "0.2"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
